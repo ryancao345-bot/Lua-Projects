@@ -1,4 +1,4 @@
--- BTH Hub v1.1.5
+-- BTH Hub v1.2.0
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -440,7 +440,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.1.5", 5)
+infoRow(homePanel, "BTH Hub v1.2.0", 5)
 heading(farmLeft, "FARMING", 1)
 local setDigVisual
 local digError
@@ -708,7 +708,193 @@ local teleportBusy = false
 local setFarmVisual
 local farmCycles = 0
 local selectedField
+-- Collectible visuals are created by CollectiblesAnimator in workspace.Collectibles.
+-- Parts are pooled; the CollectibleID, not the part instance alone, identifies a token.
+local tokenRecords = {}
+local tokenTarget
+local tokenGoal
+local tokenStatus = infoRow(farmRight, "Token: --", 7)
+local espEnabled = true
+local espFolder = Instance.new("Folder")
+espFolder.Name = "BTH_TokenESP"
+espFolder.Parent = workspace
+local function removeBox(record)
+    if record.box then record.box:Destroy(); record.box = nil end
+    if record.proxy then record.proxy:Destroy(); record.proxy = nil end
+end
+local function removeRecord(part)
+    local record = tokenRecords[part]
+    if record then
+        removeBox(record)
+        tokenRecords[part] = nil
+    end
+end
+local function resetTokenTarget()
+    tokenTarget = nil
+    tokenGoal = nil
+    if tokenStatus.Parent then tokenStatus.Text = "Token: --" end
+end
+local function isToken(part, folder)
+    if not part:IsA("BasePart") or part.Parent ~= folder then return false end
+    if part:GetAttribute("CollectibleID") == nil or part:GetAttribute("TreasureID") ~= nil then return false end
+    local front = part:FindFirstChild("FrontDecal")
+    local back = part:FindFirstChild("BackDecal")
+    -- Some collectible bodies are intentionally transparent; their decals are not.
+    return (front and front:IsA("Decal") and front.Transparency < 0.95)
+        or (back and back:IsA("Decal") and back.Transparency < 0.95) or false
+end
+local function liveToken(record)
+    return record and tokenRecords[record.part] == record
+        and record.part.Parent == record.folder
+        and record.part:GetAttribute("CollectibleID") == record.id
+        and not record.retired
+end
+local function ensureBox(record)
+    if record.box then return end
+    local proxy = Instance.new("Part")
+    proxy.Name = "BTH_ESP_Visual_Only"
+    proxy.Anchored = true
+    proxy.CanCollide = false
+    proxy.CanTouch = false
+    proxy.CanQuery = false
+    proxy.Transparency = 1
+    proxy.CastShadow = false
+    proxy.Size = record.part.Size + Vector3.new(0.15, 0.15, 0.15)
+    proxy.CFrame = record.part.CFrame
+    proxy.Parent = espFolder
+    local box = Instance.new("SelectionBox")
+    box.Name = "BTH_ESP_Box"
+    box.Adornee = proxy
+    box.Color3 = Color3.fromRGB(255, 0, 255)
+    box.SurfaceTransparency = 1
+    box.LineThickness = 0.08
+    box.Parent = gui
+    record.proxy, record.box = proxy, box
+end
+local function refreshTokens()
+    local folder = workspace:FindFirstChild("Collectibles")
+    for part, record in pairs(tokenRecords) do
+        if not folder or part.Parent ~= folder or part:GetAttribute("CollectibleID") ~= record.id then
+            removeRecord(part)
+        end
+    end
+    if not folder then return end
+    for _, part in ipairs(folder:GetChildren()) do
+        if isToken(part, folder) then
+            local id = part:GetAttribute("CollectibleID")
+            local record = tokenRecords[part]
+            if not record then
+                record = {part=part, folder=folder, id=id, origin=part.Position,
+                    name=tostring(part:GetAttribute("DebugName") or "Unknown"), retryAt=0}
+                tokenRecords[part] = record
+            end
+            -- The native collection animation lifts the visual from its spawn position.
+            -- Do not keep chasing that animation while the client is removing it.
+            if part.Position.Y - record.origin.Y > 0.65 then record.retired = true end
+            if espEnabled and not record.retired then ensureBox(record) else removeBox(record) end
+        elseif tokenRecords[part] then
+            tokenRecords[part].retired = true
+            removeBox(tokenRecords[part])
+        end
+    end
+end
+local setESP = makeToggle(farmLeft, "Token ESP", 5, function(value)
+    espEnabled = value
+    if not value then
+        for _, record in pairs(tokenRecords) do removeBox(record) end
+    end
+end)
+setESP(true)
+-- One lightweight scan shared by targeting and ESP; no separate full scans per pickup.
+task.spawn(function()
+    while gui.Parent do
+        if espEnabled or State.farm then
+            local ok, err = pcall(refreshTokens)
+            if not ok then warn("[BTH] Token refresh:", err) end
+        end
+        task.wait(0.15)
+    end
+end)
+connect(RunService.RenderStepped, function()
+    for _, record in pairs(tokenRecords) do
+        if record.proxy then
+            if liveToken(record) then
+                record.proxy.CFrame = record.part.CFrame
+                record.proxy.Size = record.part.Size + Vector3.new(0.15, 0.15, 0.15)
+            else
+                removeBox(record)
+            end
+        end
+    end
+end)
+local function horizontalDistance(a, b)
+    local d = a - b
+    return Vector3.new(d.X, 0, d.Z).Magnitude
+end
+local function eligibleToken(record, zone, root)
+    return liveToken(record) and inField(zone, record.origin)
+        and math.abs(record.origin.Y - root.Position.Y) <= 8
+end
+local function tokenPriority(record)
+    return record.name:lower() == "token link" and 1 or 0
+end
+-- Called only from the existing farm controller; native walking/pickup,
+-- no touch simulation and no additional server calls.
+local function collectStep(zone, root)
+    local now = os.clock()
+    if tokenTarget then
+        local r = tokenTarget.record
+        if not eligibleToken(r, zone, root) then
+            resetTokenTarget()
+        elseif now >= tokenTarget.deadline then
+            r.retryAt = now + 3
+            resetTokenTarget()
+        else
+            local distance = horizontalDistance(root.Position, r.origin)
+            if distance <= 1.5 then
+                tokenGoal = nil
+                tokenTarget.arrived = tokenTarget.arrived or now
+                if now - tokenTarget.arrived >= 1.4 then
+                    r.retryAt = now + 3
+                    resetTokenTarget()
+                end
+            else
+                tokenTarget.arrived = nil
+                tokenGoal = r.origin
+            end
+            if tokenTarget then return end
+        end
+    end
+    local best, bestDistance, bestPriority = nil, math.huge, -1
+    for _, record in pairs(tokenRecords) do
+        if now >= record.retryAt and eligibleToken(record, zone, root) then
+            local distance = horizontalDistance(root.Position, record.origin)
+            local priority = tokenPriority(record)
+            if priority > bestPriority or (priority == bestPriority and distance < bestDistance) then
+                best, bestDistance, bestPriority = record, distance, priority
+            end
+        end
+    end
+    if best then
+        local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
+        local speed = humanoid and math.max(humanoid.WalkSpeed, 4) or 16
+        tokenTarget = {record=best, deadline=now + math.clamp(bestDistance / speed * 2 + 2, 3, 20)}
+        tokenGoal = best.origin
+        tokenStatus.Text = "Token: " .. best.name
+    else
+        -- Idle in the field center, as in BSSA, without repeated teleports.
+        tokenGoal = horizontalDistance(root.Position, zone.Position) > 2 and zone.Position or nil
+        tokenStatus.Text = "Token: Waiting"
+    end
+end
+local function cleanupTokens()
+    resetTokenTarget()
+    for part in pairs(tokenRecords) do removeRecord(part) end
+    if espFolder.Parent then espFolder:Destroy() end
+end
+
 local function farmStatus(phase, message)
+    if phase ~= "Farming" then resetTokenTarget() end
     State.phase = phase
     phaseLabel.Text = "Phase: " .. phase
     modeLabel.Text = "Mode: " .. phase
@@ -740,7 +926,16 @@ local function lockMovement()
             local character = Player.Character
             local humanoid = character and character:FindFirstChildOfClass("Humanoid")
             if humanoid then
-                humanoid:Move(Vector3.zero, false)
+                local direction = Vector3.zero
+                if State.dig and State.phase == "Farming" and tokenGoal then
+                    local root = liveRoot()
+                    if root then
+                        local offset = tokenGoal - root.Position
+                        local horizontal = Vector3.new(offset.X, 0, offset.Z)
+                        if horizontal.Magnitude > 1.25 then direction = horizontal.Unit end
+                    end
+                end
+                humanoid:Move(direction, false)
                 humanoid.Jump = false
             end
         end)
@@ -753,6 +948,7 @@ end
 local function finishFarm(ticket, message)
     if farmGeneration ~= ticket or not gui.Parent then return end
     State.farm = false
+    resetTokenTarget()
     cancelConversionWorker()
     unlockMovement()
     State.phase = "Idle"
@@ -865,6 +1061,7 @@ end
 
 setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
     farmGeneration += 1
+    resetTokenTarget()
     cancelConversionWorker()
     local ticket = farmGeneration
     if not value then
@@ -1001,6 +1198,7 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
                     if not active() then return end
                     if digError then error("Auto Dig: " .. digError) end
                     farmStatus("Farming", "Farming " .. name)
+                    collectStep(zone, liveRoot() or root)
                     task.wait(0.15)
                 end
             end
@@ -1162,9 +1360,10 @@ gui.Destroying:Connect(function()
     farmGeneration += 1
     cancelConversionWorker()
     unlockMovement()
+    cleanupTokens()
     for _, c in ipairs(optionConnections) do c:Disconnect() end
     if animationTween then animationTween:Cancel() end
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.1.5] Successfully loaded!")
+print("[BTH Hub v1.2.0] Successfully loaded!")
