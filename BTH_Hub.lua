@@ -1,4 +1,4 @@
--- BTH Hub v1.5.2
+-- BTH Hub v1.5.3
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.2", 5)
+infoRow(homePanel, "BTH Hub v1.5.3", 5)
 heading(farmLeft, "FARMING", 2)
 local setDigVisual, requestDig
 local digError
@@ -2143,15 +2143,51 @@ end
 -- Read-only Puffshroom tracker. No changes to farming or master toggles.
 do
     local page = addTab("Puffshrooms", 4)
-    local left, right = makeColumns(page)
-    heading(left, "NEXT NATURAL SPAWN", 1)
-    local countdown = infoRow(left, "Calculating...", 2)
-    countdown.TextColor3 = THEME.Accent
-    local spawnStatus = infoRow(left, "Looking for Puffshrooms...", 3)
-    heading(left, "ACTIVE PUFFSHROOMS", 4)
-    heading(right, "SPAWN HISTORY", 1)
-    local historyNote = infoRow(right, "Current session only", 2)
-    historyNote.TextColor3 = THEME.Muted
+    local function label(parent, value, size, color, font, x, w, align)
+        return create("TextLabel", {
+            Position=x, Size=w, BackgroundTransparency=1, Text=value,
+            TextSize=size, TextColor3=color, Font=font,
+            TextXAlignment=align or Enum.TextXAlignment.Left,
+            TextTruncate=Enum.TextTruncate.AtEnd, Parent=parent
+        })
+    end
+    local function block(parent, pos, size, color, radius)
+        return create("Frame", {Position=pos, Size=size, BackgroundColor3=color,
+            BorderSizePixel=0, Parent=parent},radius)
+    end
+    local rightAlign=Enum.TextXAlignment.Right
+    local top=block(page,UDim2.fromOffset(0,0),UDim2.new(1,0,0,44),THEME.Panel,5)
+    label(top,"NEXT NATURAL SPAWN  (:15 / :45)",10,THEME.Muted,FONT_BOLD,UDim2.fromOffset(10,3),UDim2.new(0.65,-10,0,15))
+    local countdown=label(top,"--:--",20,THEME.Accent,FONT_BOLD,UDim2.fromOffset(10,17),UDim2.new(0.4,0,0,23))
+    local spawnStatus=label(top,"Scanning...",12,THEME.Green,FONT,UDim2.new(0.4,0,0,17),UDim2.new(0.6,-10,0,23),rightAlign)
+    local activeButton=create("TextButton", {Position=UDim2.fromOffset(0,49),Size=UDim2.new(0.5,-3,0,25),Text="Active Puffshrooms",TextSize=12,Font=FONT_BOLD,TextColor3=THEME.Text,BackgroundColor3=THEME.AccentDim,BorderSizePixel=0,AutoButtonColor=false,Parent=page},4)
+    local historyButton=create("TextButton", {Position=UDim2.new(0.5,3,0,49),Size=UDim2.new(0.5,-3,0,25),Text="Spawn History",TextSize=12,Font=FONT,TextColor3=THEME.Muted,BackgroundColor3=THEME.Panel,BorderSizePixel=0,AutoButtonColor=false,Parent=page},4)
+    local function listPanel()
+        local panel=makePanel(page)
+        panel.Position=UDim2.fromOffset(0,79)
+        panel.Size=UDim2.new(1,0,1,-79)
+        local padding=panel:FindFirstChildOfClass("UIPadding")
+        padding.PaddingTop=UDim.new(0,5); padding.PaddingBottom=UDim.new(0,5)
+        padding.PaddingLeft=UDim.new(0,6); padding.PaddingRight=UDim.new(0,9)
+        panel:FindFirstChildOfClass("UIListLayout").Padding=UDim.new(0,5)
+        return panel
+    end
+    local left,right=listPanel(),listPanel()
+    right.Visible=false
+    local function showHistory(show)
+        left.Visible=not show; right.Visible=show
+        activeButton.BackgroundColor3=show and THEME.Panel or THEME.AccentDim
+        historyButton.BackgroundColor3=show and THEME.AccentDim or THEME.Panel
+        activeButton.TextColor3=show and THEME.Muted or THEME.Text
+        historyButton.TextColor3=show and THEME.Text or THEME.Muted
+        activeButton.Font=show and FONT or FONT_BOLD
+        historyButton.Font=show and FONT_BOLD or FONT
+    end
+    connect(activeButton.MouseButton1Click,function() showHistory(false) end)
+    connect(historyButton.MouseButton1Click,function() showHistory(true) end)
+    local emptyActive=heading(left,"No visible Puffshrooms",0)
+    local historyNote=heading(right,"No spawns observed yet",0)
+    historyNote.Font=FONT; historyNote.TextSize=11
     local seen, history, activeRows, historyRows = {}, {}, {}, {}
     local candidates, initialScan = {}, true
     local rarityColors = {
@@ -2276,46 +2312,95 @@ do
         end
         return {model=model, zone=zone, level=math.floor(level), rarity=rarity, gen=gen, p=p, m=m, seconds=seconds}
     end
-    local function row(parent, order, height)
-        local frame = create("Frame", {Size=UDim2.new(1,0,0,height), LayoutOrder=order, BackgroundColor3=THEME.Control, BorderSizePixel=0, Parent=parent}, 4)
-        local function line(y, size, color)
-            return create("TextLabel", {Size=UDim2.new(1,-16,0,16), Position=UDim2.fromOffset(8,y), BackgroundTransparency=1, Text="", TextSize=size, Font=FONT, TextColor3=color, TextXAlignment=Enum.TextXAlignment.Left, TextTruncate=Enum.TextTruncate.AtEnd, Parent=frame})
-        end
-        local r = {frame=frame, title=line(5,12,THEME.Text), detail=line(22,11,THEME.Muted)}
-        if height >= 60 then r.extra=line(39,11,THEME.Muted) end
-        return r
+    local rarityRank={Common=1,Rare=2,Epic=3,Legendary=4,Mythic=5}
+    local function higher(a,b)
+        local ar,br=rarityRank[a.rarity] or 0,rarityRank[b.rarity] or 0
+        if ar~=br then return ar>br end
+        if a.level~=b.level then return a.level>b.level end
+        if a.zone~=b.zone then return a.zone<b.zone end
+        return (tonumber(a.model:GetAttribute("PuffshroomId")) or 0)<(tonumber(b.model:GetAttribute("PuffshroomId")) or 0)
+    end
+    local function groupCard(order)
+        local frame=block(left,UDim2.new(),UDim2.new(1,0,0,24),THEME.Control,4)
+        frame.LayoutOrder=order
+        local title=label(frame,"",13,THEME.Text,FONT_BOLD,UDim2.fromOffset(8,0),UDim2.new(0.75,-8,0,24))
+        local count=label(frame,"",10,THEME.Muted,FONT,UDim2.new(0.75,0,0,0),UDim2.new(0.25,-8,0,24),rightAlign)
+        local divider=block(frame,UDim2.fromOffset(8,24),UDim2.new(1,-16,0,1),THEME.Border)
+        return {frame=frame,title=title,count=count,rows={}}
+    end
+    local function mushroomRow(group,index)
+        local frame=create("Frame", {Position=UDim2.fromOffset(8,25+(index-1)*23),Size=UDim2.new(1,-16,0,23),BackgroundTransparency=1,Parent=group.frame})
+        local title=label(frame,"",12,THEME.Text,FONT_BOLD,UDim2.fromOffset(0,0),UDim2.new(0.32,-3,1,0))
+        local progress=label(frame,"",11,THEME.Text,FONT,UDim2.new(0.32,0,0,0),UDim2.new(0.55,-4,1,0),rightAlign)
+        local timer=label(frame,"",12,THEME.Muted,FONT_BOLD,UDim2.new(0.87,0,0,0),UDim2.new(0.13,0,1,0),rightAlign)
+        return {frame=frame,title=title,progress=progress,timer=timer}
     end
     local function updateActive(list)
-        for index, item in ipairs(list) do
-            local r=activeRows[index]
-            if not r then r=row(left,4+index,60); activeRows[index]=r end
-            r.frame.Visible=true
-            r.title.Text=string.format("Lv %d %s", item.level, item.rarity)
-            r.title.TextColor3=rarityColors[item.rarity] or THEME.Text
-            r.detail.Text=item.zone .. "  |  " .. (item.seconds and clockText(item.seconds) or "--:--")
-            if item.p and item.m and item.m>0 and item.m<math.huge and item.p==item.p then
-                r.extra.Text=string.format("%s / %s  (%d%%)",amount(item.p),amount(item.m),math.floor(math.clamp(item.p/item.m,0,1)*100))
-            else r.extra.Text="Pollen progress unavailable" end
+        local groups,byZone={},{}
+        for _,item in ipairs(list) do
+            local group=byZone[item.zone]
+            if not group then
+                group={zone=item.zone,items={}}; byZone[item.zone]=group
+                table.insert(groups,group)
+            end
+            table.insert(group.items,item)
         end
-        for i=#list+1,#activeRows do activeRows[i].frame:Destroy(); activeRows[i]=nil end
+        for _,group in ipairs(groups) do table.sort(group.items,higher) end
+        table.sort(groups,function(a,b)
+            if higher(a.items[1],b.items[1]) then return true end
+            if higher(b.items[1],a.items[1]) then return false end
+            return a.zone<b.zone
+        end)
+        emptyActive.Visible=#groups==0
+        for index,group in ipairs(groups) do
+            local card=activeRows[index]
+            if not card then card=groupCard(index); activeRows[index]=card end
+            card.title.Text=group.zone
+            card.count.Text=string.format("%d active",#group.items)
+            card.frame.Size=UDim2.new(1,0,0,25+#group.items*23+2)
+            for j,item in ipairs(group.items) do
+                local r=card.rows[j]
+                if not r then r=mushroomRow(card,j); card.rows[j]=r end
+                r.title.Text=string.format("Lv %d %s",item.level,item.rarity)
+                r.title.TextColor3=rarityColors[item.rarity] or THEME.Text
+                r.timer.Text=item.seconds and clockText(item.seconds) or "--:--"
+                r.timer.TextColor3=item.seconds and (item.seconds<=30 and THEME.Red or Color3.fromRGB(242,189,105)) or THEME.Muted
+                if item.p and item.m and item.m>0 and item.m<math.huge and item.p==item.p then
+                    local pct=math.clamp(item.p/item.m,0,1)*100
+                    local percent=pct>0 and pct<0.1 and "<0.1%" or string.format("%.1f%%",pct)
+                    r.progress.Text=string.format("%s / %s  (%s)",amount(item.p),amount(item.m),percent)
+                else r.progress.Text="Progress unavailable" end
+            end
+            for j=#group.items+1,#card.rows do card.rows[j].frame:Destroy(); card.rows[j]=nil end
+        end
+        for i=#groups+1,#activeRows do activeRows[i].frame:Destroy(); activeRows[i]=nil end
+        return #groups
     end
     local function updateHistory()
-        for index, item in ipairs(history) do
+        for index,item in ipairs(history) do
             local r=historyRows[index]
-            if not r then r=row(right,2+index,44); historyRows[index]=r end
+            if not r then
+                local frame=block(right,UDim2.new(),UDim2.new(1,0,0,28),THEME.Control,4)
+                frame.LayoutOrder=index
+                r={frame=frame,
+                    title=label(frame,"",12,THEME.Text,FONT_BOLD,UDim2.fromOffset(8,0),UDim2.new(0.42,-8,1,0)),
+                    detail=label(frame,"",12,THEME.Text,FONT,UDim2.new(0.42,0,0,0),UDim2.new(0.34,-3,1,0)),
+                    kind=label(frame,"",10,THEME.Muted,FONT,UDim2.new(0.76,0,0,0),UDim2.new(0.24,-8,1,0),rightAlign)}
+                historyRows[index]=r
+            end
             r.title.Text=item.zone
-            r.title.TextColor3=rarityColors[item.rarity] or THEME.Text
-            local kind=item.existing and "Already active" or (item.gen==0 and "Root" or (item.gen and "Gen "..item.gen or "Spawn"))
-            r.detail.Text=string.format("%s  Lv %d %s",kind,item.level,item.rarity)
+            r.detail.Text=string.format("Lv %d %s",item.level,item.rarity)
+            r.detail.TextColor3=rarityColors[item.rarity] or THEME.Text
+            r.kind.Text=item.existing and "Already active" or (item.gen==0 and "Root" or (item.gen and "Gen "..item.gen or "Spawn"))
         end
         for i=#history+1,#historyRows do historyRows[i].frame:Destroy(); historyRows[i]=nil end
-        historyNote.Text=#history==0 and "No spawns observed yet" or "Newest first | up to 30 spawns"
+        historyNote.Text=#history==0 and "No spawns observed yet" or "Newest first | Last 30 observed spawns"
+        historyButton.Text=string.format("Spawn History (%d)",#history)
     end
     local function update()
         local now=math.floor(workspace:GetServerTimeNow())
         local withinHour=now%3600
         local untilSpawn=(withinHour<900 and 900 or (withinHour<2700 and 2700 or 4500))-withinHour
-        countdown.Text=clockText(untilSpawn).."  |  :15 / :45"
         local list, changed = {}, false
         for model in pairs(candidates) do
             if not model:IsDescendantOf(workspace) then
@@ -2335,14 +2420,11 @@ do
             end
         end
         initialScan=false
-        table.sort(list,function(a,b)
-            if a.level~=b.level then return a.level>b.level end
-            if a.zone~=b.zone then return a.zone<b.zone end
-            return (tonumber(a.model:GetAttribute("PuffshroomId")) or 0)<(tonumber(b.model:GetAttribute("PuffshroomId")) or 0)
-        end)
-        spawnStatus.Text=#list==0 and "No visible Puffshrooms" or string.format("%d active Puffshroom%s",#list,#list==1 and "" or "s")
+        local fieldCount=updateActive(list)
+        countdown.Text=clockText(untilSpawn)
+        spawnStatus.Text=string.format("%d active  |  %d field%s",#list,fieldCount,fieldCount==1 and "" or "s")
         spawnStatus.TextColor3=#list>0 and THEME.Green or THEME.Muted
-        updateActive(list)
+        activeButton.Text=string.format("Active Puffshrooms (%d)",#list)
         if changed or #history==0 then updateHistory() end
     end
     -- Do not depend on any particular Workspace folder path. Scan once and track
@@ -2472,4 +2554,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.2] Successfully loaded!")
+print("[BTH Hub v1.5.3] Successfully loaded!")
