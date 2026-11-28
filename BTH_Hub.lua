@@ -1,4 +1,4 @@
--- BTH Hub v1.2.0
+-- BTH Hub v1.2.1
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -440,7 +440,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.2.0", 5)
+infoRow(homePanel, "BTH Hub v1.2.1", 5)
 heading(farmLeft, "FARMING", 1)
 local setDigVisual
 local digError
@@ -734,20 +734,51 @@ local function resetTokenTarget()
     tokenGoal = nil
     if tokenStatus.Parent then tokenStatus.Text = "Token: --" end
 end
-local function isToken(part, folder)
-    if not part:IsA("BasePart") or part.Parent ~= folder then return false end
-    if part:GetAttribute("CollectibleID") == nil or part:GetAttribute("TreasureID") ~= nil then return false end
-    local front = part:FindFirstChild("FrontDecal")
-    local back = part:FindFirstChild("BackDecal")
-    -- Some collectible bodies are intentionally transparent; their decals are not.
-    return (front and front:IsA("Decal") and front.Transparency < 0.95)
-        or (back and back:IsA("Decal") and back.Transparency < 0.95) or false
+-- Match exported tokens first; support older client visuals without the debug attributes.
+local function tokenId(part)
+    return part:GetAttribute("CollectibleID") or part.Name:match("^[Cc]ollectible_(.+)$") or part
+end
+local function visibleDecal(part)
+    for _, child in ipairs(part:GetChildren()) do
+        if child:IsA("Decal") and child.Texture ~= "" and child.Transparency < 0.98 then
+            return true
+        end
+    end
+    return false
+end
+local function isToken(part, trustedFolder)
+    if not part:IsA("BasePart") or not part:IsDescendantOf(workspace) then return false end
+    if part:IsDescendantOf(espFolder) or part:GetAttribute("TreasureID") ~= nil then return false end
+    local name = part.Name:lower()
+    if name:find("treasure", 1, true) then return false end
+    if not visibleDecal(part) then return false end
+    if part:GetAttribute("CollectibleID") ~= nil or name:match("^collectible_") then return true end
+    -- Only relax the metadata requirement inside a dedicated token container.
+    return trustedFolder == true and part.Anchored and not part.CanCollide
 end
 local function liveToken(record)
     return record and tokenRecords[record.part] == record
-        and record.part.Parent == record.folder
-        and record.part:GetAttribute("CollectibleID") == record.id
+        and record.part:IsDescendantOf(workspace)
+        and tokenId(record.part) == record.id
         and not record.retired
+end
+local tokenScanLabel = infoRow(farmRight, "Detected: --", 8)
+local tokenFolders = {}
+local nextFolderScan = 0
+local fallbackCandidates = {}
+local function discoverTokenFolders()
+    table.clear(tokenFolders)
+    table.clear(fallbackCandidates)
+    for _, object in ipairs(workspace:GetDescendants()) do
+        local name = object.Name:lower()
+        if (object:IsA("Folder") or object:IsA("Model")) and
+            (name == "collectibles" or name == "tokens" or name == "collectibletokens" or name == "dupedtokens") then
+            tokenFolders[#tokenFolders + 1] = object
+        elseif object:IsA("BasePart") and
+            (object:GetAttribute("CollectibleID") ~= nil or name:match("^collectible_")) then
+            fallbackCandidates[#fallbackCandidates + 1] = object
+        end
+    end
 end
 local function ensureBox(record)
     if record.box then return end
@@ -768,35 +799,50 @@ local function ensureBox(record)
     box.Color3 = Color3.fromRGB(255, 0, 255)
     box.SurfaceTransparency = 1
     box.LineThickness = 0.08
-    box.Parent = gui
+    box.Parent = proxy
     record.proxy, record.box = proxy, box
 end
 local function refreshTokens()
-    local folder = workspace:FindFirstChild("Collectibles")
-    for part, record in pairs(tokenRecords) do
-        if not folder or part.Parent ~= folder or part:GetAttribute("CollectibleID") ~= record.id then
+    local now = os.clock()
+    if now >= nextFolderScan then
+        discoverTokenFolders()
+        nextFolderScan = now + 3
+    end
+    local seen = {}
+    local function consider(part, trustedFolder)
+        if seen[part] or not isToken(part, trustedFolder) then return end
+        seen[part] = true
+        local id = tokenId(part)
+        local record = tokenRecords[part]
+        if record and (record.id ~= id or record.parent ~= part.Parent) then
             removeRecord(part)
+            record = nil
+        end
+        if not record then
+            record = {part=part, parent=part.Parent, id=id, origin=part.Position,
+                name=tostring(part:GetAttribute("DebugName") or part.Name), retryAt=0}
+            tokenRecords[part] = record
+        end
+        if part.Position.Y - record.origin.Y > 0.65 then record.retired = true end
+        if espEnabled and not record.retired then ensureBox(record) else removeBox(record) end
+    end
+    for _, folder in ipairs(tokenFolders) do
+        if folder:IsDescendantOf(workspace) then
+            for _, part in ipairs(folder:GetDescendants()) do consider(part, true) end
         end
     end
-    if not folder then return end
-    for _, part in ipairs(folder:GetChildren()) do
-        if isToken(part, folder) then
-            local id = part:GetAttribute("CollectibleID")
-            local record = tokenRecords[part]
-            if not record then
-                record = {part=part, folder=folder, id=id, origin=part.Position,
-                    name=tostring(part:GetAttribute("DebugName") or "Unknown"), retryAt=0}
-                tokenRecords[part] = record
-            end
-            -- The native collection animation lifts the visual from its spawn position.
-            -- Do not keep chasing that animation while the client is removing it.
-            if part.Position.Y - record.origin.Y > 0.65 then record.retired = true end
-            if espEnabled and not record.retired then ensureBox(record) else removeBox(record) end
-        elseif tokenRecords[part] then
-            tokenRecords[part].retired = true
-            removeBox(tokenRecords[part])
+    for _, part in ipairs(fallbackCandidates) do consider(part, false) end
+    local total, fieldCount = 0, 0
+    local zone = selectedField and getField(selectedField)
+    for part, record in pairs(tokenRecords) do
+        if not seen[part] then
+            removeRecord(part)
+        elseif liveToken(record) then
+            total = total + 1
+            if zone and inField(zone, record.origin) then fieldCount = fieldCount + 1 end
         end
     end
+    tokenScanLabel.Text = string.format("Detected: %d | Field: %d", total, fieldCount)
 end
 local setESP = makeToggle(farmLeft, "Token ESP", 5, function(value)
     espEnabled = value
@@ -810,7 +856,10 @@ task.spawn(function()
     while gui.Parent do
         if espEnabled or State.farm then
             local ok, err = pcall(refreshTokens)
-            if not ok then warn("[BTH] Token refresh:", err) end
+            if not ok then
+                tokenScanLabel.Text = "Detection error: " .. tostring(err):sub(1, 55)
+                warn("[BTH] Token refresh:", err)
+            end
         end
         task.wait(0.15)
     end
@@ -1366,4 +1415,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.2.0] Successfully loaded!")
+print("[BTH Hub v1.2.1] Successfully loaded!")
