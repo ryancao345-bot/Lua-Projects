@@ -9,7 +9,7 @@
 -- PART 1: SERVICES, CONFIGURATION & STATE
 -- ============================================================
 
-local HUB_VERSION = "2.2.88"
+local HUB_VERSION = "2.2.89"
 local HUB_BUILD = "Glitch Challenge"
 
 local Players = game:GetService("Players")
@@ -2071,18 +2071,25 @@ do
     local links, stingers = false, false
     local generation, nextStinger = 0, 0
     local retry = setmetatable({}, {__mode = "k"})
-    heading(panel, "GLITCH CHALLENGE", 1)
-    makeToggle(panel, "Token Link Collect", 2, function(value)
+    local setMaster, setLinks, setStingers, setSpeed
+    local glitchDig = false
+    local speedEnabled = false
+    local function syncMaster()
+        if setMaster then setMaster(links and stingers and speedEnabled and glitchDig) end
+    end
+    local function changeLinks(value)
         links = value
         generation += 1
         table.clear(retry)
-    end)
-    makeToggle(panel, "Auto Stinger", 3, function(value)
-        stingers = value
-        nextStinger = 0
-    end)
-    local status = infoRow(panel, "Stinger: Off", 4)
-    local speedEnabled = false
+        syncMaster()
+    end
+    local function changeStingers(value)
+        if stingers ~= value then
+            stingers = value
+            nextStinger = 0
+        end
+        syncMaster()
+    end
     releaseSpeedBuff = function()
         speedEnabled = false
     end
@@ -2095,29 +2102,57 @@ do
             humanoid.WalkSpeed = 65
         end
     end
-    makeToggle(panel, "Speed Buff", 5, function(value)
+    local function changeSpeed(value)
         if value then
             speedEnabled = true
             applySpeedBuff()
             setStatus("Speed Buff on")
-        else
+        elseif speedEnabled then
             releaseSpeedBuff()
             setStatus("Speed Buff off - reset character to restore speed")
         end
+        syncMaster()
+    end
+    local function changeDig(value)
+        if value then
+            State.dig = true
+            if setFarmDigVisual then setFarmDigVisual(false) end
+        elseif glitchDig then
+            State.dig = false
+        end
+        glitchDig = value
+        syncMaster()
+    end
+    heading(panel, "GLITCH CHALLENGE", 1)
+    setMaster = makeToggle(panel, "Enable All", 2, function(value)
+        setLinks(value)
+        changeLinks(value)
+        setStingers(value)
+        changeStingers(value)
+        setSpeed(value)
+        changeSpeed(value)
+        changeDig(value)
+        setGlitchDigVisual(value)
+        syncMaster()
     end)
+    setLinks = makeToggle(panel, "Token Link Collect", 3, changeLinks)
+    setStingers = makeToggle(panel, "Auto Stinger", 4, changeStingers)
+    local status = infoRow(panel, "Stinger: Off", 5)
+    setSpeed = makeToggle(panel, "Speed Buff", 6, changeSpeed)
     task.spawn(function()
         while State.active do
             task.wait(0.1)
             applySpeedBuff()
         end
     end)
-
-    setGlitchDigVisual = makeToggle(panel, "Auto Dig", 6, function(value)
-        State.dig = value
-        if value and setFarmDigVisual then
-            setFarmDigVisual(false)
+    local digVisual = makeToggle(panel, "Auto Dig", 7, changeDig)
+    setGlitchDigVisual = function(value)
+        digVisual(value)
+        if not value then
+            glitchDig = false
+            syncMaster()
         end
-    end)
+    end
 
     local function available()
         return State.active and links and not State.farm and not State.sprout
