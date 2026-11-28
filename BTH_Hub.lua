@@ -1,4 +1,4 @@
--- BTH Hub v1.0.3
+-- BTH Hub v1.0.4
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -342,6 +342,35 @@ local function infoRow(parent, text, order)
     })
 end
 
+local function makeButton(parent, title, order, callback)
+    local button = create("TextButton", {
+        Size = UDim2.new(1, 0, 0, 34),
+        LayoutOrder = order,
+        BackgroundColor3 = THEME.Control,
+        AutoButtonColor = false,
+        Text = "  " .. title,
+        TextSize = 12,
+        Font = FONT,
+        TextColor3 = THEME.Text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Parent = parent
+    }, 4)
+
+    connect(button.MouseEnter, function()
+        button.BackgroundColor3 = THEME.Hover
+    end)
+
+    connect(button.MouseLeave, function()
+        button.BackgroundColor3 = THEME.Control
+    end)
+
+    connect(button.MouseButton1Click, function()
+        callback(button)
+    end)
+
+    return button
+end
+
 local function makeToggle(parent, title, order, callback)
     local enabled = false
 
@@ -401,13 +430,15 @@ end
 
 local homePage = addTab("Home", 1)
 local farmPage = addTab("Farming", 2)
+local tpPage = addTab("Teleports", 3)
 local homePanel = makePanel(homePage)
 local farmLeft, farmRight = makeColumns(farmPage)
+local tpLeft, tpRight = makeColumns(tpPage)
 heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.0.3", 5)
+infoRow(homePanel, "BTH Hub v1.0.4", 5)
 heading(farmLeft, "FARMING", 1)
 local generation = 0
 local setDigVisual
@@ -437,6 +468,67 @@ setDigVisual = makeToggle(farmLeft, "Auto Dig", 2, function(value)
         end
     end)
 end)
+-- Hive teleport: look up the current claim at click time.
+local function getHiveDestination()
+    local platforms = workspace:FindFirstChild("HivePlatforms")
+    if not platforms then return nil, "Hive platforms not found" end
+
+    local honeycombRef = Player:FindFirstChild("Honeycomb")
+    local honeycomb = honeycombRef and honeycombRef:IsA("ObjectValue")
+        and honeycombRef.Value
+
+    for _, platform in ipairs(platforms:GetChildren()) do
+        local playerRef = platform:FindFirstChild("PlayerRef")
+        local hiveRef = platform:FindFirstChild("Hive")
+        local ownsPlatform = playerRef and playerRef:IsA("ObjectValue")
+            and playerRef.Value == Player
+        local ownsHive = honeycomb and hiveRef and hiveRef:IsA("ObjectValue")
+            and hiveRef.Value == honeycomb
+
+        if ownsPlatform or ownsHive then
+            local marker = platform:FindFirstChild("HiveRespawnPoint")
+            if marker and marker:IsA("BasePart") then
+                return marker.CFrame + Vector3.new(0, 3, 0)
+            end
+            local base = platform:FindFirstChild("Platform")
+            if base and base:IsA("BasePart") then
+                return base.CFrame + Vector3.new(0, 3, 0)
+            end
+            return nil, "Hive destination not found"
+        end
+    end
+
+    return nil, "Claim a hive first"
+end
+
+heading(tpLeft, "FIELD & HIVE", 1)
+makeButton(tpLeft, "Teleport to Hive", 2, function()
+    local character = Player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not root or not humanoid or humanoid.Health <= 0 then
+        setStatus("Character not ready")
+        return
+    end
+
+    local destination, reason = getHiveDestination()
+    if not destination then
+        setStatus(reason)
+        return
+    end
+
+    local ok, err = pcall(function()
+        root.CFrame = destination
+        root.AssemblyLinearVelocity = Vector3.zero
+    end)
+    if ok then
+        setStatus("Hive teleport requested")
+    else
+        setStatus("Hive teleport error")
+        warn(err)
+    end
+end)
+
 switchTab("Home")
 local started = os.clock()
 task.spawn(function()
@@ -536,4 +628,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.0.3] Successfully loaded!")
+print("[BTH Hub v1.0.4] Successfully loaded!")
