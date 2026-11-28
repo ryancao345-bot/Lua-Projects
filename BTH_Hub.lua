@@ -1,4 +1,4 @@
--- BTH Hub v1.2.3
+-- BTH Hub v1.2.4
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -440,7 +440,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.2.3", 5)
+infoRow(homePanel, "BTH Hub v1.2.4", 5)
 heading(farmLeft, "FARMING", 1)
 local setDigVisual
 local digError
@@ -731,7 +731,7 @@ local selectedField
 local tokenRecords = {}
 local tokenTarget
 local tokenGoal
-local idlePatch = {zone=nil, target=nil, scanAt=0, checkAt=0, flowers={}, grid={}, deadline=0}
+local idlePatch = {zone=nil, target=nil, scanAt=0, checkAt=0, flowers={}, grid={}, deadline=0, fallback=nil, moveAt=0, settledAt=nil}
 local tokenStatus = infoRow(farmRight, "Token: --", 7)
 local espEnabled = true
 local espFolder = Instance.new("Folder")
@@ -929,6 +929,9 @@ local function clearIdlePatch()
     idlePatch.target = nil
     idlePatch.checkAt = 0
     idlePatch.deadline = 0
+    idlePatch.fallback = nil
+    idlePatch.moveAt = 0
+    idlePatch.settledAt = nil
 end
 local function refreshIdleFlowers(zone, now)
     if idlePatch.zone == zone and now < idlePatch.scanAt then return end
@@ -937,29 +940,45 @@ local function refreshIdleFlowers(zone, now)
     idlePatch.scanAt = now + 2
     table.clear(idlePatch.flowers)
     table.clear(idlePatch.grid)
-    local folder = workspace:FindFirstChild("Flowers")
-    local idObject = zone:FindFirstChild("ID")
+    local folder = workspace:FindFirstChild("Flowers") or workspace:FindFirstChild("Flowers", true)
+    local idObject = zone:FindFirstChild("ID", true)
     local zoneID = idObject and idObject:IsA("ValueBase") and tonumber(idObject.Value)
         or tonumber(zone:GetAttribute("ID"))
-    if not folder or not zoneID then return end
     local circle = zone:FindFirstChild("Circle", true)
     local circular = (circle and circle:IsA("BoolValue") and circle.Value)
         or zone:GetAttribute("Circle") == true
     local half = zone.Size * 0.5
-    for _, part in ipairs(folder:GetChildren()) do
-        if part:IsA("BasePart") then
-            local id, x, z = part.Name:match("^FP(%d+)%-(%d+)%-(%d+)$")
-            if tonumber(id) == zoneID then
-                x, z = tonumber(x), tonumber(z)
-                local localPos = zone.CFrame:PointToObjectSpace(part.Position)
-                if math.abs(localPos.X) <= half.X and math.abs(localPos.Z) <= half.Z
-                    and (not circular or Vector2.new(localPos.X, localPos.Z).Magnitude <= math.min(half.X, half.Z)) then
-                    local entry = {part=part, x=x, z=z}
-                    idlePatch.flowers[#idlePatch.flowers+1] = entry
-                    idlePatch.grid[x .. ":" .. z] = entry
-                end
-            end
-        end
+    local function addFlower(part)
+        if not part:IsA("BasePart") then return end
+        local id = part.Name:match("^[Ff][Pp](%d+)%-[%d]+%-[%d]+$")
+        local top = part:FindFirstChild("TopTexture")
+        if id then
+            if zoneID and tonumber(id) ~= zoneID then return end
+        elseif not (top and top:IsA("Decal") and math.abs(part.Size.X - 4) < 0.25
+            and math.abs(part.Size.Z - 4) < 0.25) then return end
+        local localPos = zone.CFrame:PointToObjectSpace(part.Position)
+        if math.abs(localPos.X) > half.X or math.abs(localPos.Z) > half.Z
+            or (circular and Vector2.new(localPos.X, localPos.Z).Magnitude > math.min(half.X, half.Z))
+            or math.abs(localPos.Y + half.Y - part.Size.Y/2) > 4 then return end
+        -- Derive a grid from position rather than requiring identical live names.
+        local x = math.floor((localPos.X + half.X)/4 + 0.001)
+        local z = math.floor((localPos.Z + half.Z)/4 + 0.001)
+        local key = x .. ":" .. z
+        if idlePatch.grid[key] then return end
+        local entry = {part=part, x=x, z=z}
+        idlePatch.flowers[#idlePatch.flowers+1] = entry
+        idlePatch.grid[key] = entry
+    end
+    if folder then
+        for _, part in ipairs(folder:GetDescendants()) do addFlower(part) end
+    end
+    if #idlePatch.flowers == 0 then
+        -- Spatial fallback covers renamed/reparented flower containers.
+        local ok, parts = pcall(function()
+            local cf = zone.CFrame * CFrame.new(0, -half.Y + 1.25, 0)
+            return workspace:GetPartBoundsInBox(cf, Vector3.new(zone.Size.X, 8, zone.Size.Z))
+        end)
+        if ok then for _, part in ipairs(parts) do addFlower(part) end end
     end
 end
 local function flowerFill(entry)
@@ -977,8 +996,45 @@ local function patchFill(entry)
     end
     return total / 9
 end
+local function fallbackIdle(zone, root, now)
+    if idlePatch.fallback then
+        if horizontalDistance(root.Position, idlePatch.fallback) > 1.5 and now < idlePatch.deadline then
+            tokenGoal = idlePatch.fallback
+            return
+        end
+        idlePatch.fallback = nil
+        idlePatch.moveAt = now + 5
+    end
+    tokenGoal = nil
+    if now < idlePatch.moveAt then return end
+    local half = zone.Size * 0.5
+    local circle = zone:FindFirstChild("Circle", true)
+    local circular = (circle and circle:IsA("BoolValue") and circle.Value) or zone:GetAttribute("Circle") == true
+    local xMax, zMax = math.max(0, half.X-4), math.max(0, half.Z-4)
+    local best, bestDistance = nil, 0
+    for _ = 1, 12 do
+        local x, z = (math.random()*2-1)*xMax, (math.random()*2-1)*zMax
+        if not circular or Vector2.new(x,z).Magnitude <= math.max(0, math.min(half.X,half.Z)-4) then
+            local position = zone.CFrame:PointToWorldSpace(Vector3.new(x,0,z))
+            local distance = horizontalDistance(root.Position, position)
+            if distance > bestDistance then best, bestDistance = position, distance end
+        end
+    end
+    if best and bestDistance > 3 then
+        idlePatch.fallback = best
+        idlePatch.deadline = now + 12
+        tokenGoal = best
+    else
+        idlePatch.moveAt = now + 2
+    end
+end
 local function idleStep(zone, root, now)
     refreshIdleFlowers(zone, now)
+    if #idlePatch.flowers == 0 then
+        fallbackIdle(zone, root, now)
+        return "Roaming (no flower data)"
+    end
+    idlePatch.fallback = nil
     local target = idlePatch.target
     if target then
         if not target.part.Parent or not inField(zone, target.part.Position) then
@@ -986,50 +1042,51 @@ local function idleStep(zone, root, now)
         elseif horizontalDistance(root.Position, target.part.Position) > 1.5 then
             if now < idlePatch.deadline then
                 tokenGoal = target.part.Position
-                return
+                return "Moving to patch"
             end
             clearIdlePatch()
         else
             tokenGoal = nil
-            if now < idlePatch.checkAt then return end
+            idlePatch.settledAt = idlePatch.settledAt or now
+            if now < idlePatch.checkAt then return "Digging patch" end
             idlePatch.checkAt = now + 0.8
-            if flowerFill(target) > 0.10 and patchFill(target) >= 0.28 then return end
+            if flowerFill(target) > 0.20 and patchFill(target) >= 0.42 and now-idlePatch.settledAt < 8 then
+                return "Digging patch"
+            end
             clearIdlePatch()
         end
     end
-    if now < idlePatch.checkAt then tokenGoal = nil; return end
+    if now < idlePatch.checkAt then tokenGoal = nil; return "Checking patch" end
     idlePatch.checkAt = now + 0.8
-    local nearest, nearestDistance = nil, math.huge
     local best, bestScore = nil, -math.huge
+    local nearest, nearestDistance = nil, math.huge
     for _, entry in ipairs(idlePatch.flowers) do
         local part = entry.part
         if part.Parent and inField(zone, part.Position) then
             local distance = horizontalDistance(root.Position, part.Position)
             if distance < nearestDistance then nearest, nearestDistance = entry, distance end
-            if flowerFill(entry) >= 0.20 then
+            if flowerFill(entry) >= 0.20 and distance >= 5 then
                 local fill = patchFill(entry)
                 if fill >= 0.18 then
-                    -- Prefer a healthy cluster; modest distance penalty avoids long trips.
-                    local score = fill - math.min(distance, 120) * 0.002 + math.random() * 0.025
+                    local score = fill - math.min(distance, 120)*0.002 + math.random()*0.025
                     if score > bestScore then best, bestScore = entry, score end
                 end
             end
         end
     end
-    if nearest and nearestDistance <= 3 and flowerFill(nearest) > 0.10 and patchFill(nearest) >= 0.28 then
-        best = nearest
-    end
+    if nearest and nearestDistance <= 3 and flowerFill(nearest) > 0.20 and patchFill(nearest) >= 0.42
+        and not idlePatch.settledAt and not best then best = nearest end
     if best then
         idlePatch.target = best
         local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
         local speed = humanoid and math.max(humanoid.WalkSpeed, 4) or 16
         local distance = horizontalDistance(root.Position, best.part.Position)
-        idlePatch.deadline = now + math.clamp(distance / speed * 2 + 2, 3, 20)
+        idlePatch.deadline = now + math.clamp(distance/speed*2+2, 3, 20)
         tokenGoal = distance > 1.5 and best.part.Position or nil
-    else
-        -- No usable replicated flowers: stay put and check again for regrowth.
-        tokenGoal = nil
+        return "Moving to patch"
     end
+    tokenGoal = nil
+    return "Waiting for regrowth"
 end
 -- Called only from the existing farm controller; native walking/pickup,
 -- no touch simulation and no additional server calls.
@@ -1076,8 +1133,8 @@ local function collectStep(zone, root)
         tokenGoal = best.origin
         tokenStatus.Text = "Token: " .. best.name
     else
-        idleStep(zone, root, now)
-        tokenStatus.Text = "Token: Waiting"
+        local activity = idleStep(zone, root, now)
+        tokenStatus.Text = "Patch: " .. activity
     end
 end
 local function cleanupTokens()
@@ -1598,4 +1655,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.2.3] Successfully loaded!")
+print("[BTH Hub v1.2.4] Successfully loaded!")
