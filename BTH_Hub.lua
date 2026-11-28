@@ -1,4 +1,4 @@
--- BTH Hub v1.4.3
+-- BTH Hub v1.4.4
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.4.3", 5)
+infoRow(homePanel, "BTH Hub v1.4.4", 5)
 heading(farmLeft, "FARMING", 2)
 local setDigVisual, requestDig
 local digError
@@ -1845,17 +1845,22 @@ end)
 -- Farming master control: derived from actual feature state, never a fourth
 -- independent toggle. Partial state counts as OFF without disabling the others.
 local masterButton = create("TextButton", {
-    Size = UDim2.new(1, 0, 0, 38),
+    Size = UDim2.new(1, 0, 0, 32),
     LayoutOrder = 0,
     BackgroundColor3 = THEME.AccentDim,
     AutoButtonColor = false,
     Text = "Enable All: OFF",
     TextSize = 13,
-    Font = FONT_BOLD,
-    TextColor3 = THEME.Accent,
+    Font = FONT,
+    TextColor3 = THEME.Text,
     Parent = farmLeft
 }, 5)
-local masterStroke = addStroke(masterButton)
+local masterStroke = create("UIStroke", {
+    ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    Color = THEME.Accent,
+    Thickness = 1,
+    Parent = masterButton
+})
 create("Frame", {
     Size = UDim2.new(1, 0, 0, 1),
     LayoutOrder = 1,
@@ -1871,7 +1876,7 @@ refreshMaster = function()
     local enabled = allEnabled()
     masterButton.Text = enabled and "Enable All: ON" or "Enable All: OFF"
     masterButton.BackgroundColor3 = THEME.AccentDim
-    masterButton.TextColor3 = enabled and THEME.Green or THEME.Accent
+    masterButton.TextColor3 = THEME.Text
     masterStroke.Color = enabled and THEME.Green or THEME.Accent
 end
 connect(masterButton.MouseButton1Click, function()
@@ -2218,4 +2223,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.4.3] Successfully loaded!")
+print("[BTH Hub v1.4.4] Successfully loaded!")
