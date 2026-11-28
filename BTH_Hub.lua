@@ -1,4 +1,4 @@
--- BTH Hub v1.4.4
+-- BTH Hub v1.5.1
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.4.4", 5)
+infoRow(homePanel, "BTH Hub v1.5.1", 5)
 heading(farmLeft, "FARMING", 2)
 local setDigVisual, requestDig
 local digError
@@ -1383,6 +1383,13 @@ do
 end
 -- Called only from the existing farm controller; native walking/pickup,
 -- no touch simulation and no additional server calls.
+-- A failed pickup must not keep the farmer orbiting long-lived mob loot.
+-- Keep the visual/ESP record intact; suppress only movement targeting.
+local function deferFailedPickup(record, now)
+    record.failures = (record.failures or 0) + 1
+    record.retryAt = record.failures >= 2 and math.huge or now + 12
+    resetTokenTarget()
+end
 local function collectStep(zone, root)
     local now = os.clock()
     refreshIdleFlowers(zone, now)
@@ -1391,20 +1398,33 @@ local function collectStep(zone, root)
         if not eligibleTarget(r, zone, root) then
             resetTokenTarget()
         elseif now >= tokenTarget.deadline then
-            r.retryAt = now + 3
-            resetTokenTarget()
+            deferFailedPickup(r, now)
         else
             local distance = horizontalDistance(root.Position, r.origin)
-            if distance <= 1.5 then
+            local target = tokenTarget
+            -- Arrival hysteresis prevents jitter from repeatedly resetting the timer.
+            if distance <= 1.5 or (target.arrived and distance <= 2.25) then
                 tokenGoal = nil
-                tokenTarget.arrived = tokenTarget.arrived or now
-                if now - tokenTarget.arrived >= 1.4 then
-                    r.retryAt = now + 3
-                    resetTokenTarget()
+                target.arrived = target.arrived or now
+                target.progressAt = now
+                if now - target.arrived >= 1.4 then
+                    deferFailedPickup(r, now)
                 end
             else
-                tokenTarget.arrived = nil
-                tokenGoal = r.origin
+                if target.arrived then
+                    target.arrived = nil
+                    target.bestDistance = distance
+                    target.progressAt = now
+                elseif distance <= target.bestDistance - 0.6 then
+                    target.bestDistance = distance
+                    target.progressAt = now
+                end
+                -- Circling or walking into an obstacle is not progress.
+                if now - target.progressAt >= 2 then
+                    deferFailedPickup(r, now)
+                else
+                    tokenGoal = r.origin
+                end
             end
             if tokenTarget then return end
         end
@@ -1433,7 +1453,8 @@ local function collectStep(zone, root)
         clearIdlePatch()
         local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
         local speed = humanoid and math.max(humanoid.WalkSpeed, 4) or 16
-        tokenTarget = {record=best, deadline=now + math.clamp(bestDistance / speed * 2 + 2, 3, 20)}
+        tokenTarget = {record=best, deadline=now + math.clamp(bestDistance / speed * 2 + 2, 3, 20),
+            bestDistance=bestDistance, progressAt=now}
         tokenGoal = best.origin
         tokenStatus.Text = best.kind == "bubble" and "Target: Bubble" or ("Token: " .. best.name)
     else
@@ -2119,6 +2140,156 @@ do
     end
 end
 
+-- Read-only Puffshroom tracker. No changes to farming or master toggles.
+do
+    local page = addTab("Puffshrooms", 4)
+    local left, right = makeColumns(page)
+    heading(left, "NEXT NATURAL SPAWN", 1)
+    local countdown = infoRow(left, "Calculating...", 2)
+    countdown.TextColor3 = THEME.Accent
+    local spawnStatus = infoRow(left, "Looking for Puffshrooms...", 3)
+    heading(left, "ACTIVE PUFFSHROOMS", 4)
+    heading(right, "SPAWN HISTORY", 1)
+    local historyNote = infoRow(right, "Current session only", 2)
+    historyNote.TextColor3 = THEME.Muted
+    local seen, history, activeRows, historyRows = {}, {}, {}, {}
+    local folder, folderReady = nil, false
+    local rarityColors = {
+        Common = THEME.Text, Rare = Color3.fromRGB(176, 205, 238),
+        Epic = Color3.fromRGB(255, 210, 105), Legendary = Color3.fromRGB(112, 225, 255),
+        Mythic = Color3.fromRGB(194, 143, 255)
+    }
+    local function clockText(seconds)
+        seconds = math.max(0, math.floor(seconds))
+        return string.format("%02d:%02d", math.floor(seconds / 60), seconds % 60)
+    end
+    local function childPath(root, ...)
+        for _, name in ipairs({...}) do
+            root = root and root:FindFirstChild(name)
+        end
+        return root
+    end
+    local function amount(n)
+        if not n or n ~= n or n == math.huge then return "?" end
+        local units = {{1e18,"Qi"},{1e15,"Qa"},{1e12,"T"},{1e9,"B"},{1e6,"M"},{1e3,"K"}}
+        if n >= 1e21 then return string.format("%.2e", n) end
+        for _, u in ipairs(units) do
+            if n >= u[1] then return string.format("%.2f%s", n/u[1], u[2]) end
+        end
+        return string.format("%.0f", n)
+    end
+    local function readModel(model)
+        if not model:IsA("Model") then return nil end
+        local zone, level, rarity = model:GetAttribute("Zone"), model:GetAttribute("Level"), model:GetAttribute("Rarity")
+        local gen = model:GetAttribute("Generation")
+        if type(zone) ~= "string" or type(level) ~= "number" or type(rarity) ~= "string" then return nil end
+        local pollen, maxPollen = model:FindFirstChild("Pollen"), model:FindFirstChild("MaxPollen")
+        local p = pollen and pollen:IsA("NumberValue") and pollen.Value or nil
+        local m = maxPollen and maxPollen:IsA("NumberValue") and maxPollen.Value or nil
+        local g = childPath(model, "Puffball Top", "Attachment", "Gui")
+        local timer = childPath(g, "BarRow1", "Bar", "NumberLabel")
+        local seconds
+        if timer and timer:IsA("TextLabel") then
+            local mins, secs = timer.Text:match("(%d+)%s*m"), timer.Text:match("(%d+)%s*s")
+            if mins or secs then seconds = (tonumber(mins) or 0)*60 + (tonumber(secs) or 0) end
+        end
+        return {model=model, zone=zone, level=level, rarity=rarity, gen=type(gen)=="number" and gen or nil, p=p, m=m, seconds=seconds}
+    end
+    local function row(parent, order, height)
+        local frame = create("Frame", {Size=UDim2.new(1,0,0,height), LayoutOrder=order, BackgroundColor3=THEME.Control, BorderSizePixel=0, Parent=parent}, 4)
+        local function line(y, size, color)
+            return create("TextLabel", {Size=UDim2.new(1,-16,0,16), Position=UDim2.fromOffset(8,y), BackgroundTransparency=1, Text="", TextSize=size, Font=FONT, TextColor3=color, TextXAlignment=Enum.TextXAlignment.Left, TextTruncate=Enum.TextTruncate.AtEnd, Parent=frame})
+        end
+        local r = {frame=frame, title=line(5,12,THEME.Text), detail=line(22,11,THEME.Muted)}
+        if height >= 60 then r.extra=line(39,11,THEME.Muted) end
+        return r
+    end
+    local function updateActive(list)
+        for index, item in ipairs(list) do
+            local r=activeRows[index]
+            if not r then r=row(left,4+index,60); activeRows[index]=r end
+            r.frame.Visible=true
+            r.title.Text=string.format("Lv %d %s", item.level, item.rarity)
+            r.title.TextColor3=rarityColors[item.rarity] or THEME.Text
+            r.detail.Text=item.zone .. "  |  " .. (item.seconds and clockText(item.seconds) or "--:--")
+            if item.p and item.m and item.m>0 and item.m<math.huge and item.p==item.p then
+                r.extra.Text=string.format("%s / %s  (%d%%)",amount(item.p),amount(item.m),math.floor(math.clamp(item.p/item.m,0,1)*100))
+            else r.extra.Text="Pollen progress unavailable" end
+        end
+        for i=#list+1,#activeRows do activeRows[i].frame:Destroy(); activeRows[i]=nil end
+    end
+    local function updateHistory()
+        for index, item in ipairs(history) do
+            local r=historyRows[index]
+            if not r then r=row(right,2+index,44); historyRows[index]=r end
+            r.title.Text=item.zone
+            r.title.TextColor3=rarityColors[item.rarity] or THEME.Text
+            local kind=item.existing and "Already active" or (item.gen==0 and "Root" or (item.gen and "Gen "..item.gen or "Spawn"))
+            r.detail.Text=string.format("%s  Lv %d %s",kind,item.level,item.rarity)
+        end
+        for i=#history+1,#historyRows do historyRows[i].frame:Destroy(); historyRows[i]=nil end
+        historyNote.Text=#history==0 and "No spawns observed yet" or "Newest first | up to 30 spawns"
+    end
+    local function findFolder()
+        local happenings=workspace:FindFirstChild("Happenings")
+        local f=happenings and happenings:FindFirstChild("Puffshrooms")
+        if f then return f end
+        local world=workspace:FindFirstChild("World")
+        happenings=world and world:FindFirstChild("Happenings")
+        return happenings and happenings:FindFirstChild("Puffshrooms") or nil
+    end
+    local function update()
+        local now=math.floor(workspace:GetServerTimeNow())
+        local withinHour=now%3600
+        local untilSpawn=(withinHour<900 and 900 or (withinHour<2700 and 2700 or 4500))-withinHour
+        -- Server checks every five seconds; displayed time is the scheduled minute.
+        countdown.Text=clockText(untilSpawn).."  |  :15 / :45"
+        local nextFolder=findFolder()
+        if folder~=nextFolder then folder=nextFolder; folderReady=false; seen={} end
+        if not folder then
+            spawnStatus.Text="Puffshroom folder not found"
+            spawnStatus.TextColor3=THEME.Muted
+            updateActive({})
+            return
+        end
+        local list, present, changed = {}, {}, false
+        for _, model in ipairs(folder:GetChildren()) do
+            local item=readModel(model)
+            if item then
+                present[model]=true
+                if not seen[model] then
+                    seen[model]=true
+                    item.existing=not folderReady
+                    table.insert(history,1,item)
+                    if #history>30 then table.remove(history) end
+                    changed=true
+                end
+                -- Fully filled models are briefly present during the pop animation.
+                if not (item.p and item.m and item.m>0 and item.p>=item.m) then table.insert(list,item) end
+            end
+        end
+        for model in pairs(seen) do if not present[model] then seen[model]=nil end end
+        folderReady=true
+        table.sort(list,function(a,b)
+            if a.level~=b.level then return a.level>b.level end
+            if a.zone~=b.zone then return a.zone<b.zone end
+            return (a.model:GetAttribute("PuffshroomId") or 0)<(b.model:GetAttribute("PuffshroomId") or 0)
+        end)
+        spawnStatus.Text=#list==0 and "No active Puffshrooms" or string.format("%d active Puffshroom%s",#list,#list==1 and "" or "s")
+        spawnStatus.TextColor3=#list>0 and THEME.Green or THEME.Muted
+        updateActive(list)
+        if changed then updateHistory() end
+    end
+    task.spawn(function()
+        while gui.Parent do
+            local ok=pcall(update)
+            if not ok then spawnStatus.Text="Tracker data unavailable"; spawnStatus.TextColor3=THEME.Muted end
+            task.wait(0.5)
+        end
+    end)
+end
+
+
 switchTab("Home")
 local started = os.clock()
 task.spawn(function()
@@ -2223,4 +2394,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.4.4] Successfully loaded!")
+print("[BTH Hub v1.5.1] Successfully loaded!")
