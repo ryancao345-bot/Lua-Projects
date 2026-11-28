@@ -1,4 +1,4 @@
--- BTH Hub v1.3.0
+-- BTH Hub v1.3.2
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -440,7 +440,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.3.0", 5)
+infoRow(homePanel, "BTH Hub v1.3.2", 5)
 heading(farmLeft, "FARMING", 1)
 local setDigVisual
 local digError
@@ -456,7 +456,10 @@ end)
 local digPayload = buffer.fromstring("BSRP\001\000\000")
 task.spawn(function()
     while gui.Parent do
-        if State.dig and (not State.farm or State.phase == "Farming") then
+        local character = Player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if State.dig and (not State.farm or State.phase == "Farming")
+            and humanoid and humanoid.Health > 0 and character:FindFirstChild("HumanoidRootPart") then
             local ok, err = pcall(function() remote:FireServer(digPayload) end)
             if not ok then
                 digError = tostring(err)
@@ -1343,8 +1346,14 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
     local name = selectedField
     fieldLabel.Text = "Field: " .. name
     farmStatus("Waiting", "Checking field and backpack")
-    local function active()
+    local function enabled()
         return gui.Parent ~= nil and State.farm and farmGeneration == ticket
+    end
+    -- A character instance has its own lifetime; old tasks must not carry
+    -- destinations or conversion requests into the next life.
+    local lifeRoot
+    local function active()
+        return enabled() and lifeRoot ~= nil and liveRoot() == lifeRoot
     end
     local function move(destination, context)
         local ok, why = goTo(destination, active)
@@ -1352,149 +1361,180 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
         return ok
     end
     task.spawn(function()
-        local ok, failure = pcall(function()
-            -- Recenter once on every enable, even if already inside the field.
-            if not active() then return end
-            local initialZone = getField(name)
-            if not initialZone then error("Selected field not visible") end
-            farmStatus("Returning", "Going to " .. name)
-            if not move(fieldDestination(initialZone), "Field travel") then return end
-            local statsMissingAt
-            while active() do
-                local root = liveRoot()
-                local zone = getField(name)
-                local current, capacity = readPollen()
-                if not root then error("Character unavailable; restart after respawn") end
-                if not zone then error("Selected field not visible") end
-                if not State.dig then
-                    statsMissingAt = nil
-                    farmStatus("Waiting", "Enable Auto Dig to start farming")
-                    task.wait(0.15)
-                elseif current == nil then
-                    farmStatus("Waiting", "Waiting for backpack stats")
-                    statsMissingAt = statsMissingAt or os.clock()
-                    if os.clock() - statsMissingAt > 12 then error("Backpack stats unavailable") end
-                    task.wait(0.25)
-                elseif current >= capacity then
-                    statsMissingAt = nil
-                    farmStatus("Returning", "Backpack full - returning to hive")
-                    local destination, reason = getHiveDestination()
-                    if not active() then return end
-                    if not destination then error(reason or "Claim a hive first") end
-                    if not move(destination, "Hive return") then return end
-                    farmStatus("Converting", "Converting pollen at hive")
-                    -- Never block the state controller on the conversion command.
-                    -- Its completion is not a prerequisite for returning to the field.
-                    local remaining = readPollen()
-                    if remaining == nil then error("Backpack stats unavailable at hive") end
-                    local previous = remaining
-                    local lastProgress = os.clock()
-                    local startedConversion = conversionActive() or remaining <= 0
-                    local requestDone = startedConversion
-                    local requestFailure
-                    local watchingConversion = true
-                    local zeroSince, lastBagLinkAt, sawBagLink = nil, nil, false
-                    local previousLinks
-                    local lastHoney
-                    if not startedConversion then
-                        setStatus("Starting honey conversion")
-                        conversionWorker = task.spawn(function()
-                            local callOK, sent, why = pcall(requestConversion, function()
-                                return active() and watchingConversion
-                            end)
-                            if not active() or not watchingConversion then return end
-                            if not callOK then
-                                requestFailure = tostring(sent)
-                            elseif not sent then
-                                requestFailure = tostring(why or "Honey command failed")
-                            end
-                            requestDone = true
-                        end)
-                    end
-                    while active() do
-                        local pollen = readPollen()
-                        local now = os.clock()
-                        if not liveRoot() then error("Character unavailable during conversion") end
-                        local links = backpackCarryLinks()
-                        local making = conversionActive()
-                        if links and links > 0 then
-                            sawBagLink = true
-                            lastBagLinkAt = now
-                        end
-                        if links ~= previousLinks then lastProgress = now end
-                        previousLinks = links
-                        -- Honey progress keeps the safe fallback alive when the
-                        -- player's bee visuals are hidden or missing.
-                        local stats = Player:FindFirstChild("CoreStats")
-                        local honey = stats and stats:FindFirstChild("Honey")
-                        local honeyValue = honey and honey:IsA("ValueBase") and tostring(honey.Value) or nil
-                        if honeyValue and lastHoney and honeyValue ~= lastHoney then lastProgress = now end
-                        lastHoney = honeyValue
-                        if pollen ~= nil and previous ~= nil and pollen ~= previous then
-                            lastProgress = now
-                            if pollen < previous then startedConversion = true end
-                        end
-                        if pollen ~= nil then previous = pollen end
-                        if making then startedConversion = true end
-                        if pollen ~= nil and pollen <= 0 then
-                            zeroSince = zeroSince or now
-                            -- Wait for bag-source links to clear, then allow time
-                            -- for the server's honey award and replication to settle.
-                            -- Do not wait for balloon-source beams. If no bag link was
-                            -- observed, require native conversion completion instead.
-                            local quiet = now - math.max(zeroSince, lastBagLinkAt or zeroSince) >= 1.5
-                            if quiet and ((links == 0 and sawBagLink) or (not making and (links == nil or links == 0))) then
-                                break
-                            end
-                            if not sawBagLink then
-                                setStatus("Backpack empty - waiting for conversion confirmation")
-                            else
-                                setStatus("Backpack empty - finishing bee loads (" .. tostring(links or "?") .. ")")
-                            end
-                        else
-                            zeroSince = nil
-                        end
-                        if startedConversion then
-                            if not zeroSince then setStatus("Converting pollen at hive") end
-                        elseif requestDone and requestFailure then
-                            error(requestFailure)
-                        elseif os.clock()-lastProgress > 15 then
-                            error(requestDone and "Honey making did not start" or "Honey command stalled")
-                        end
-                        if os.clock()-lastProgress > 90 then error("Conversion stalled") end
-                        task.wait(0.25)
-                    end
-                    watchingConversion = false
-                    if not active() then return end
-                    cancelConversionWorker()
-                    farmCycles += 1
-                    cycleLabel.Text = "Cycles: " .. farmCycles
-                    zone = getField(name)
-                    if not zone then error("Selected field not visible") end
-                    farmStatus("Returning", "Returning to " .. name)
-                    if not move(fieldDestination(zone), "Field return") then return end
-                    if State.dig then
-                        farmStatus("Farming", "Farming " .. name)
-                    else
-                        farmStatus("Waiting", "Enable Auto Dig to start farming")
-                    end
-                else
-                    statsMissingAt = nil
-                    if not inField(zone, root.Position) then
+        while enabled() do
+            local root = liveRoot()
+            if not root then
+                farmStatus("Respawning", "Waiting for character to respawn")
+                task.wait(0.25)
+            else
+                lifeRoot = root
+                -- Let the new character and its stats settle before using it.
+                farmStatus("Waiting", "Preparing character")
+                task.wait(0.6)
+                if not enabled() then return end
+                if active() then
+                    local ok, failure = pcall(function()
+                        -- Recenter on enable and after each respawn.
+                        if not active() then return end
+                        local initialZone = getField(name)
+                        if not initialZone then error("Selected field not visible") end
                         farmStatus("Returning", "Going to " .. name)
-                        if not move(fieldDestination(zone), "Field travel") then return end
+                        if not move(fieldDestination(initialZone), "Field travel") then return end
+                        local statsMissingAt
+                        while active() do
+                            local root = liveRoot()
+                            local zone = getField(name)
+                            local current, capacity = readPollen()
+                            if not root or not active() then return end
+                            if not zone then error("Selected field not visible") end
+                            if not State.dig then
+                                statsMissingAt = nil
+                                farmStatus("Waiting", "Enable Auto Dig to start farming")
+                                task.wait(0.15)
+                            elseif current == nil then
+                                farmStatus("Waiting", "Waiting for backpack stats")
+                                statsMissingAt = statsMissingAt or os.clock()
+                                if os.clock() - statsMissingAt > 12 then error("Backpack stats unavailable") end
+                                task.wait(0.25)
+                            elseif current >= capacity then
+                                statsMissingAt = nil
+                                farmStatus("Returning", "Backpack full - returning to hive")
+                                local destination, reason = getHiveDestination()
+                                if not active() then return end
+                                if not destination then error(reason or "Claim a hive first") end
+                                if not move(destination, "Hive return") then return end
+                                farmStatus("Converting", "Converting pollen at hive")
+                                -- Never block the state controller on the conversion command.
+                                -- Its completion is not a prerequisite for returning to the field.
+                                local remaining = readPollen()
+                                if remaining == nil then error("Backpack stats unavailable at hive") end
+                                local previous = remaining
+                                local lastProgress = os.clock()
+                                local startedConversion = conversionActive() or remaining <= 0
+                                local requestDone = startedConversion
+                                local requestFailure
+                                local watchingConversion = true
+                                local zeroSince, lastBagLinkAt, sawBagLink = nil, nil, false
+                                local previousLinks
+                                local lastHoney
+                                if not startedConversion then
+                                    setStatus("Starting honey conversion")
+                                    conversionWorker = task.spawn(function()
+                                        local callOK, sent, why = pcall(requestConversion, function()
+                                            return active() and watchingConversion
+                                        end)
+                                        if not active() or not watchingConversion then return end
+                                        if not callOK then
+                                            requestFailure = tostring(sent)
+                                        elseif not sent then
+                                            requestFailure = tostring(why or "Honey command failed")
+                                        end
+                                        requestDone = true
+                                    end)
+                                end
+                                while active() do
+                                    local pollen = readPollen()
+                                    local now = os.clock()
+                                    if not active() then return end
+                                    local links = backpackCarryLinks()
+                                    local making = conversionActive()
+                                    if links and links > 0 then
+                                        sawBagLink = true
+                                        lastBagLinkAt = now
+                                    end
+                                    if links ~= previousLinks then lastProgress = now end
+                                    previousLinks = links
+                                    -- Honey progress keeps the safe fallback alive when the
+                                    -- player's bee visuals are hidden or missing.
+                                    local stats = Player:FindFirstChild("CoreStats")
+                                    local honey = stats and stats:FindFirstChild("Honey")
+                                    local honeyValue = honey and honey:IsA("ValueBase") and tostring(honey.Value) or nil
+                                    if honeyValue and lastHoney and honeyValue ~= lastHoney then lastProgress = now end
+                                    lastHoney = honeyValue
+                                    if pollen ~= nil and previous ~= nil and pollen ~= previous then
+                                        lastProgress = now
+                                        if pollen < previous then startedConversion = true end
+                                    end
+                                    if pollen ~= nil then previous = pollen end
+                                    if making then startedConversion = true end
+                                    if pollen ~= nil and pollen <= 0 then
+                                        zeroSince = zeroSince or now
+                                        -- Wait for bag-source links to clear, then allow time
+                                        -- for the server's honey award and replication to settle.
+                                        -- Do not wait for balloon-source beams. If no bag link was
+                                        -- observed, require native conversion completion instead.
+                                        local quiet = now - math.max(zeroSince, lastBagLinkAt or zeroSince) >= 1.5
+                                        if quiet and ((links == 0 and sawBagLink) or (not making and (links == nil or links == 0))) then
+                                            break
+                                        end
+                                        if not sawBagLink then
+                                            setStatus("Backpack empty - waiting for conversion confirmation")
+                                        else
+                                            setStatus("Backpack empty - finishing bee loads (" .. tostring(links or "?") .. ")")
+                                        end
+                                    else
+                                        zeroSince = nil
+                                    end
+                                    if startedConversion then
+                                        if not zeroSince then setStatus("Converting pollen at hive") end
+                                    elseif requestDone and requestFailure then
+                                        error(requestFailure)
+                                    elseif os.clock()-lastProgress > 15 then
+                                        error(requestDone and "Honey making did not start" or "Honey command stalled")
+                                    end
+                                    if os.clock()-lastProgress > 90 then error("Conversion stalled") end
+                                    task.wait(0.25)
+                                end
+                                watchingConversion = false
+                                if not active() then return end
+                                cancelConversionWorker()
+                                farmCycles += 1
+                                cycleLabel.Text = "Cycles: " .. farmCycles
+                                zone = getField(name)
+                                if not zone then error("Selected field not visible") end
+                                farmStatus("Returning", "Returning to " .. name)
+                                if not move(fieldDestination(zone), "Field return") then return end
+                                if State.dig then
+                                    farmStatus("Farming", "Farming " .. name)
+                                else
+                                    farmStatus("Waiting", "Enable Auto Dig to start farming")
+                                end
+                            else
+                                statsMissingAt = nil
+                                if not inField(zone, root.Position) then
+                                    farmStatus("Returning", "Going to " .. name)
+                                    if not move(fieldDestination(zone), "Field travel") then return end
+                                end
+                                if not active() then return end
+                                if digError then error("Auto Dig: " .. digError) end
+                                farmStatus("Farming", "Farming " .. name)
+                                collectStep(zone, liveRoot() or root)
+                                task.wait(0.15)
+                            end
+                        end
+                    end)
+                    if not enabled() then return end
+                    if active() then
+                        if not ok then
+                            warn("[BTH] Auto Farm:", failure)
+                            finishFarm(ticket, "Farm error: " .. tostring(failure):gsub("^.-:%d+: ", ""))
+                        else
+                            finishFarm(ticket, "Auto Farm stopped")
+                        end
+                        return
                     end
-                    if not active() then return end
-                    if digError then error("Auto Dig: " .. digError) end
-                    farmStatus("Farming", "Farming " .. name)
-                    collectStep(zone, liveRoot() or root)
-                    task.wait(0.15)
                 end
+                -- Death or character replacement: clear only transient work.
+                -- Preserve field selection, toggles and the completed cycle count.
+                if not enabled() then return end
+                lifeRoot = nil
+                cancelConversionWorker()
+                resetTokenTarget()
+                clearIdlePatch()
+                digError = nil
+                farmStatus("Respawning", "Character lost - waiting for respawn")
+                task.wait(0.25)
             end
-        end)
-        if not ok and active() then
-            warn("[BTH] Auto Farm:", failure)
-            finishFarm(ticket, "Farm error: " .. tostring(failure):gsub("^.-:%d+: ", ""))
         end
     end)
 end)
@@ -1570,7 +1610,13 @@ do
             {"Petal Shop", "Petal Shop"},
             {"DapperItemShop", "Dapper Item Shop"},
             {"DapperPlanterShop", "Dapper Planter Shop"},
-            {"CaveGuards", "Cave Guards"}
+            {"CaveGuards", "Cave Guards"},
+            {"BadgeGuildOmegaShop", "Badge Guild Omega Shop"},
+            {"BadgeGuildSprinklerShop", "Badge Guild Sprinkler Shop"},
+            {"BadgeGuildAccessoryShop", "Badge Guild Accessory Shop"},
+            {"BeestigeShop", "Beestige Shop"},
+            {"RoyalAscendedMaskShop", "Royal Ascended Mask Shop"},
+            {"VoidEquipmentShop", "Void Equipment Shop"}
         }},
         {panel=tpLeft, title="DISPENSERS & OTHER SHOPS", order=3, entries={
             {"EggDispenser", "Egg Dispenser"},
@@ -1647,7 +1693,10 @@ do
         setStatus("Finding " .. label .. "...")
         task.spawn(function()
             local ok, err = pcall(function()
-                local folder = workspace:FindFirstChild("Shops")
+                local world = workspace:FindFirstChild("World")
+                local interactions = world and world:FindFirstChild("Interactions")
+                local folder = (interactions and interactions:FindFirstChild("Shops"))
+                    or workspace:FindFirstChild("Shops")
                 local shop = folder and folder:FindFirstChild(id)
                 if not shop then setStatus(label .. " not available"); return end
                 local placeValue = game:GetService("ReplicatedFirst"):FindFirstChild("PlaceType")
@@ -1808,4 +1857,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.3.0] Successfully loaded!")
+print("[BTH Hub v1.3.2] Successfully loaded!")
