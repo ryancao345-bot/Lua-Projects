@@ -1,10 +1,10 @@
--- BTH Hub v1.0.7
+-- BTH Hub v1.1.1
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local CFG = {WindowWidth=620, WindowHeight=365}
-local State = {status="Ready", dig=false, farm=false}
+local State = {status="Ready", dig=false, farm=false, phase="Idle"}
 local connections = {}
 local function connect(signal, callback)
     local c = signal:Connect(callback)
@@ -438,39 +438,39 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.0.7", 5)
+infoRow(homePanel, "BTH Hub v1.1.1", 5)
 heading(farmLeft, "FARMING", 1)
-local generation = 0
 local setDigVisual
 setDigVisual = makeToggle(farmLeft, "Auto Dig", 2, function(value)
     State.dig = value
-    generation += 1
-    local id = generation
     if not State.farm then
         modeLabel.Text = value and "Mode: Auto Dig" or "Mode: Idle"
         setStatus(value and "Auto Dig active" or "Ready")
     end
-    if not value then return end
-    task.spawn(function()
-        while gui.Parent and State.dig and generation == id do
-            local ok, err = pcall(function()
-                if not State.farm then
-                    remote:FireServer(buffer.fromstring("BSRP\001\000\000"))
-                end
-            end)
+end)
+-- One collection worker, using the original Auto Dig request for both modes.
+-- Auto Farm owns its collection phase; manual dig is paused at the hive.
+local digError
+local digPayload = buffer.fromstring("BSRP\001\000\000")
+task.spawn(function()
+    while gui.Parent do
+        if (State.farm and State.phase == "Farming") or (State.dig and not State.farm) then
+            local ok, err = pcall(function() remote:FireServer(digPayload) end)
             if not ok then
-                if generation == id and gui.Parent then
+                digError = tostring(err)
+                if not State.farm then
                     State.dig = false
                     setDigVisual(false)
                     modeLabel.Text = "Mode: Idle"
                     setStatus("Auto Dig error")
-                    warn(err)
                 end
-                break
+                warn("[BTH] Auto Dig:", err)
+            else
+                digError = nil
             end
-            task.wait(0.1)
         end
-    end)
+        task.wait(0.1)
+    end
 end)
 -- Hive teleport: resolve the current claim using the game's hive identifiers.
 local function getHiveDestination()
@@ -570,7 +570,7 @@ local function getHiveDestination()
     return nil, "HivePlatforms found; no matching claim on client"
 end
 
--- Basic farming controller: start in any flower field and return to that spot.
+-- Farming controller: live field selection, one dig worker, and explicit phases.
 local function liveRoot()
     local character = Player.Character
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -579,43 +579,93 @@ local function liveRoot()
     return nil
 end
 
-local function readPollen()
-    local stats = Player:FindFirstChild("CoreStats")
-    local p = stats and stats:FindFirstChild("Pollen")
-    local c = stats and stats:FindFirstChild("Capacity")
-    local current = p and p:IsA("ValueBase") and tonumber(p.Value)
-    local capacity = c and c:IsA("ValueBase") and tonumber(c.Value)
-    if current and capacity and capacity > 0 then return current, capacity end
-    return nil, nil
+local function cleanNumber(raw)
+    if raw == nil then return nil end
+    local value = tonumber((tostring(raw):gsub(",", ""):gsub("%s", "")))
+    if value and value == value and value >= 0 and value < math.huge then return value end
+    return nil
 end
 
+local function readPollen()
+    -- MeterHUDInit uses these exact replicated values and renders the same
+    -- information in ScreenGui.MeterHUD.PollenMeter.Bar.TextLabel.
+    -- Read the displayed counter first when it is available (no module require).
+    local playerGui = Player:FindFirstChildOfClass("PlayerGui")
+    local screen = playerGui and playerGui:FindFirstChild("ScreenGui")
+    local hud = screen and screen:FindFirstChild("MeterHUD")
+    local meter = hud and hud:FindFirstChild("PollenMeter")
+    local bar = meter and meter:FindFirstChild("Bar")
+    local text = bar and bar:FindFirstChild("TextLabel")
+    if text and text:IsA("TextLabel") then
+        local left, right = text.Text:match("^%s*([%d,%.%s]+)%s*/%s*([%d,%.%s]+)%s*$")
+        local p, c = cleanNumber(left), cleanNumber(right)
+        if p and c and c > 0 then return p, c, "HUD" end
+    end
+    local stats = Player:FindFirstChild("CoreStats")
+    local function stat(name)
+        local exact = stats and stats:FindFirstChild(name .. "Exact")
+        local plain = stats and stats:FindFirstChild(name)
+        return (exact and exact:IsA("ValueBase") and cleanNumber(exact.Value))
+            or (plain and plain:IsA("ValueBase") and cleanNumber(plain.Value))
+    end
+    local p, c = stat("Pollen"), stat("Capacity")
+    if p and c and c > 0 then return p, c, "CoreStats" end
+    return nil, nil, "Unavailable"
+end
+
+-- FieldNames provides progression order; list the actual live FlowerZones,
+-- including additional zones not present in that module.
+local fieldOrder = {
+    "Sunflower Field", "Dandelion Field", "Mushroom Field", "Blue Flower Field",
+    "Clover Field", "Strawberry Field", "Spider Field", "Bamboo Field",
+    "Pineapple Patch", "Stump Field", "Cactus Field", "Pumpkin Patch",
+    "Pine Tree Forest", "Rose Field", "Mountain Top Field", "Ant Field",
+    "Pepper Patch", "Coconut Field", "Hub Field"
+}
+local fieldRank = {}
+for i, name in ipairs(fieldOrder) do fieldRank[name] = i end
+local function fieldFolder()
+    return workspace:FindFirstChild("FlowerZones") or workspace:FindFirstChild("FlowerZones", true)
+end
+local function getField(name)
+    local folder = fieldFolder()
+    local zone = folder and folder:FindFirstChild(name)
+    return zone and zone:IsA("BasePart") and zone or nil
+end
+local function listFields()
+    local folder = fieldFolder()
+    local names = {}
+    if folder then
+        for _, zone in ipairs(folder:GetChildren()) do
+            if zone:IsA("BasePart") then table.insert(names, zone.Name) end
+        end
+    end
+    table.sort(names, function(a,b)
+        local ra, rb = fieldRank[a] or 999, fieldRank[b] or 999
+        if ra == rb then return a < b end
+        return ra < rb
+    end)
+    return names
+end
 local function inField(zone, position)
-    if not zone or not zone.Parent or not zone:IsA("BasePart") then return false end
+    if not zone or not zone.Parent then return false end
     local p = zone.CFrame:PointToObjectSpace(position)
     local half = zone.Size * 0.5
     return math.abs(p.X) <= half.X and math.abs(p.Z) <= half.Z
         and p.Y >= -half.Y - 5 and p.Y <= half.Y + 20
 end
-
-local function standingField(root)
-    local folder = workspace:FindFirstChild("FlowerZones")
-    if not folder then return nil end
-    local best, bestY
-    for _, zone in ipairs(folder:GetChildren()) do
-        if inField(zone, root.Position) then
-            local dy = math.abs(zone.CFrame:PointToObjectSpace(root.Position).Y)
-            if not bestY or dy < bestY then best, bestY = zone, dy end
-        end
-    end
-    return best
+local function fieldDestination(zone)
+    local root = liveRoot()
+    local humanoid = root and root.Parent:FindFirstChildOfClass("Humanoid")
+    local height = humanoid and (humanoid.HipHeight + root.Size.Y/2) or 3
+    return CFrame.new(zone.Position + Vector3.new(0, zone.Size.Y/2 + height + 0.15, 0))
 end
-
 local function conversionActive()
     local ref = Player:FindFirstChild("Honeycomb")
     local hive = ref and ref:IsA("ObjectValue") and ref.Value
     local phase = hive and hive:FindFirstChild("Phase")
-    if Player:GetAttribute("ConvertingAtHive") == true then return true end
-    return phase and phase:IsA("ValueBase") and phase.Value == "Making" or false
+    return Player:GetAttribute("ConvertingAtHive") == true
+        or (phase and phase:IsA("ValueBase") and phase.Value == "Making") or false
 end
 
 local function goTo(destination, stillActive)
@@ -633,164 +683,249 @@ local function goTo(destination, stillActive)
 end
 
 heading(farmRight, "FARM STATUS", 1)
-local fieldLabel = infoRow(farmRight, "Field: Stand in a field", 2)
+local fieldLabel = infoRow(farmRight, "Field: None", 2)
 local pollenLabel = infoRow(farmRight, "Backpack: --", 3)
 local cycleLabel = infoRow(farmRight, "Cycles: 0", 4)
 local phaseLabel = infoRow(farmRight, "Phase: Idle", 5)
+local sourceLabel = infoRow(farmRight, "Stats: Waiting", 6)
 local farmGeneration = 0
 local teleportBusy = false
 local setFarmVisual
 local farmCycles = 0
+local selectedField
 local function farmStatus(phase, message)
+    State.phase = phase
     phaseLabel.Text = "Phase: " .. phase
     modeLabel.Text = "Mode: " .. phase
     setStatus(message)
 end
-
 local function finishFarm(ticket, message)
     if farmGeneration ~= ticket or not gui.Parent then return end
     State.farm = false
+    State.phase = "Idle"
     setFarmVisual(false)
     phaseLabel.Text = "Phase: Idle"
     modeLabel.Text = State.dig and "Mode: Auto Dig" or "Mode: Idle"
     setStatus(message)
 end
 
-setFarmVisual = makeToggle(farmLeft, "Auto Farm", 3, function(value)
-    if value and teleportBusy then
-        setFarmVisual(false)
-        setStatus("Wait for hive teleport to finish")
-        return
+-- BSSA-style scrolling dropdown, rebuilt when opened so streamed/live zones
+-- are reflected. A selection is locked while a cycle is running.
+local wrapper = create("Frame", {
+    Size = UDim2.new(1, 0, 0, 35), LayoutOrder = 3,
+    BackgroundColor3 = THEME.Control, ClipsDescendants = true, Parent = farmLeft
+}, 4)
+local selector = create("TextButton", {
+    Size = UDim2.new(1, 0, 0, 35), BackgroundTransparency = 1,
+    Text = "", Parent = wrapper
+})
+local selectionLabel = create("TextLabel", {
+    Size = UDim2.new(1, -33, 1, 0), Position = UDim2.fromOffset(9,0),
+    BackgroundTransparency = 1, Text = "Field: None", TextSize = 12,
+    Font = FONT, TextColor3 = THEME.Text, TextTruncate = Enum.TextTruncate.AtEnd,
+    TextXAlignment = Enum.TextXAlignment.Left, Parent = selector
+})
+local arrow = create("TextLabel", {
+    Size = UDim2.fromOffset(25,35), Position = UDim2.new(1,-28,0,0),
+    BackgroundTransparency = 1, Text = "v", TextSize = 12, Font = FONT_BOLD,
+    TextColor3 = THEME.Muted, Parent = selector
+})
+local fieldScroll = create("ScrollingFrame", {
+    Size = UDim2.new(1,-6,0,135), Position = UDim2.fromOffset(3,37),
+    BackgroundColor3 = THEME.Sidebar, BorderSizePixel = 0,
+    ScrollBarThickness = 3, CanvasSize = UDim2.new(),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = wrapper
+},3)
+create("UIListLayout", {Padding = UDim.new(0,2), SortOrder = Enum.SortOrder.LayoutOrder, Parent = fieldScroll})
+local opened = false
+local optionConnections = {}
+local function setOpen(value)
+    opened = value
+    wrapper.Size = UDim2.new(1,0,0,value and 174 or 35)
+    arrow.Text = value and "^" or "v"
+end
+local function refreshOptions()
+    for _, c in ipairs(optionConnections) do c:Disconnect() end
+    table.clear(optionConnections)
+    for _, child in ipairs(fieldScroll:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
     end
-    State.farm = value
+    for index, name in ipairs(listFields()) do
+        local option = create("TextButton", {
+            Size = UDim2.new(1,-3,0,27), LayoutOrder = index,
+            BackgroundColor3 = THEME.Control, AutoButtonColor = false,
+            Text = "  " .. name, TextSize = 11, Font = FONT,
+            TextColor3 = THEME.Text, TextXAlignment = Enum.TextXAlignment.Left,
+            Parent = fieldScroll
+        },3)
+        optionConnections[#optionConnections+1] = option.MouseButton1Click:Connect(function()
+            if State.farm then setOpen(false); return end
+            selectedField = name
+            selectionLabel.Text = "Field: " .. name
+            fieldLabel.Text = "Field: " .. name
+            setOpen(false)
+            setStatus("Selected " .. name)
+        end)
+    end
+    fieldScroll.CanvasPosition = Vector2.zero
+end
+connect(selector.MouseButton1Click, function()
+    if State.farm then setStatus("Stop Auto Farm to change fields"); return end
+    if not opened then
+        refreshOptions()
+        if #optionConnections == 0 then setStatus("FlowerZones not visible"); return end
+    end
+    setOpen(not opened)
+end)
+
+-- Load the normal game networking interface only when a conversion is needed.
+-- A stalled require cannot block collection or the backpack display.
+local eventsApi, eventsLoading, eventsFailure
+local function requestConversion(active)
+    if not eventsApi and not eventsLoading then
+        eventsLoading = true
+        eventsFailure = nil
+        task.spawn(function()
+            local ok, result = pcall(function()
+                return require(remote.Parent)
+            end)
+            if ok and type(result) == "table" and type(result.ClientCall) == "function" then
+                eventsApi = result
+            else
+                eventsFailure = tostring(result)
+            end
+            eventsLoading = false
+        end)
+    end
+    local deadline = os.clock() + 8
+    while active() and not eventsApi do
+        if eventsFailure or os.clock() >= deadline then
+            return false, "Honey command module unavailable"
+        end
+        task.wait(0.1)
+    end
+    if not active() then return false, "Cancelled" end
+    if conversionActive() then return true end
+    local ok, err = pcall(function() eventsApi.ClientCall("PlayerHiveCommand", "ToggleHoneyMaking") end)
+    return ok, ok and nil or tostring(err)
+end
+
+setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
     farmGeneration += 1
     local ticket = farmGeneration
     if not value then
         finishFarm(ticket, "Auto Farm stopped")
         return
     end
+    if teleportBusy or not selectedField or not getField(selectedField) then
+        State.farm = false
+        setFarmVisual(false)
+        setStatus(teleportBusy and "Wait for hive teleport" or "Select an available field first")
+        return
+    end
+    setOpen(false)
+    State.farm = true
+    digError = nil
     farmCycles = 0
     cycleLabel.Text = "Cycles: 0"
-    fieldLabel.Text = "Field: Stand in a field"
-    farmStatus("Waiting", "Auto Farm: stand in a flower field")
+    local name = selectedField
+    fieldLabel.Text = "Field: " .. name
+    farmStatus("Waiting", "Checking field and backpack")
     local function active()
         return gui.Parent ~= nil and State.farm and farmGeneration == ticket
     end
+    local function move(destination, context)
+        local ok, why = goTo(destination, active)
+        if not ok and active() then error(context .. ": " .. tostring(why)) end
+        return ok
+    end
     task.spawn(function()
         local ok, failure = pcall(function()
-            local rs = game:GetService("ReplicatedStorage")
-            local gameFolder = rs:WaitForChild("Game", 10)
-            local equipment = gameFolder and gameFolder:WaitForChild("Equipment", 10)
-            local collectors = equipment and equipment:WaitForChild("Collectors", 10)
-            local collectorModule = collectors and collectors:WaitForChild("LocalCollect", 10)
-            local shared = rs:WaitForChild("Shared", 10)
-            local network = shared and shared:WaitForChild("Network", 10)
-            local eventsModule = network and network:WaitForChild("Events", 10)
-            if not active() then return end
-            if not collectorModule or not eventsModule then error("Collection modules not available") end
-            local collector = require(collectorModule)
-            local events = require(eventsModule)
-            if not active() then return end
-            local zone, fieldSpot
-            while active() and not zone do
-                local root = liveRoot()
-                if root then
-                    zone = standingField(root)
-                    if zone then fieldSpot = root.CFrame end
-                end
-                if not zone then task.wait(0.25) end
-            end
-            if not active() then return end
-            fieldLabel.Text = "Field: " .. zone.Name
-            local hiveDestination, reason = getHiveDestination()
-            if not active() then return end
-            if not hiveDestination then error(reason or "Claim a hive first") end
-
+            local statsMissingAt
             while active() do
                 local root = liveRoot()
+                local zone = getField(name)
                 local current, capacity = readPollen()
-                if not root then
-                    error("Character unavailable; restart Auto Farm in a field")
-                elseif not current then
-                    farmStatus("Waiting", "Waiting for pollen stats")
-                    task.wait(0.5)
-                elseif not zone.Parent then
-                    error("Selected field no longer available")
-                elseif current < capacity then
-                    farmStatus("Farming", "Farming " .. zone.Name)
-                    if not inField(zone, root.Position) then
-                        local moved, why = goTo(fieldSpot, active)
-                        if not active() then return end
-                        if not moved then error("Field return: " .. why) end
-                    end
-                    -- The game's own collection routine respects equipped-tool cooldowns.
-                    collector.Run()
-                    task.wait(0.2)
-                else
+                if not root then error("Character unavailable; restart after respawn") end
+                if not zone then error("Selected field not visible") end
+                if current == nil then
+                    farmStatus("Waiting", "Waiting for backpack stats")
+                    statsMissingAt = statsMissingAt or os.clock()
+                    if os.clock() - statsMissingAt > 12 then error("Backpack stats unavailable") end
+                    task.wait(0.25)
+                elseif current >= capacity or conversionActive() then
+                    statsMissingAt = nil
                     farmStatus("Returning", "Backpack full - returning to hive")
-                    local destination, why = getHiveDestination()
+                    local destination, reason = getHiveDestination()
                     if not active() then return end
-                    if not destination then error(why or "Hive unavailable") end
-                    local moved, moveError = goTo(destination, active)
-                    if not active() then return end
-                    if not moved then error("Hive return: " .. moveError) end
+                    if not destination then error(reason or "Claim a hive first") end
+                    if not move(destination, "Hive return") then return end
                     farmStatus("Converting", "Converting pollen at hive")
-                    local pollen = readPollen()
-                    if pollen and pollen > 0 and not conversionActive() then
-                        events.ClientCall("PlayerHiveCommand", "ToggleHoneyMaking")
+                    -- Refresh stats after arrival; send the normal toggle only once.
+                    local remaining = readPollen()
+                    if remaining == nil then error("Backpack stats unavailable at hive") end
+                    if remaining > 0 and not conversionActive() then
+                        local sent, why = requestConversion(active)
+                        if not active() then return end
+                        if not sent then error(why) end
                     end
-                    if not active() then return end
-                    local deadline = os.clock() + 10
-                    while active() and not conversionActive() do
-                        pollen = readPollen()
-                        if pollen and pollen <= 0 then break end
-                        if os.clock() >= deadline then error("Honey making did not start") end
-                        task.wait(0.25)
-                    end
-                    local previous = readPollen()
-                    local changedAt = os.clock()
+                    local previous = remaining
+                    local lastProgress = os.clock()
+                    local startedConversion = conversionActive() or remaining <= 0
                     while active() do
-                        local remaining = readPollen()
+                        local pollen = readPollen()
                         if not liveRoot() then error("Character unavailable during conversion") end
-                        if remaining and previous and remaining < previous then changedAt = os.clock() end
-                        if remaining then previous = remaining end
-                        if remaining and remaining <= 0 and not conversionActive() then break end
-                        if remaining and remaining > 0 and not conversionActive() then
-                            error("Honey making stopped before backpack emptied")
+                        if pollen ~= nil and previous ~= nil and pollen < previous then
+                            lastProgress = os.clock()
+                            startedConversion = true
                         end
-                        if (not remaining or remaining > 0) and os.clock() - changedAt > 90 then
-                            error("Conversion stalled")
+                        if pollen ~= nil then previous = pollen end
+                        if conversionActive() then startedConversion = true end
+                        if pollen ~= nil and pollen <= 0 and not conversionActive() then break end
+                        if not startedConversion and os.clock()-lastProgress > 15 then
+                            error("Honey making did not start")
                         end
-                        task.wait(0.35)
+                        if os.clock()-lastProgress > 90 then error("Conversion stalled") end
+                        task.wait(0.25)
                     end
                     if not active() then return end
                     farmCycles += 1
                     cycleLabel.Text = "Cycles: " .. farmCycles
-                    farmStatus("Returning", "Returning to " .. zone.Name)
-                    local returned, whyReturn = goTo(fieldSpot, active)
+                    zone = getField(name)
+                    if not zone then error("Selected field not visible") end
+                    farmStatus("Returning", "Returning to " .. name)
+                    if not move(fieldDestination(zone), "Field return") then return end
+                else
+                    statsMissingAt = nil
+                    if not inField(zone, root.Position) then
+                        farmStatus("Returning", "Going to " .. name)
+                        if not move(fieldDestination(zone), "Field travel") then return end
+                    end
                     if not active() then return end
-                    if not returned then error("Field return: " .. whyReturn) end
+                    if digError then error("Auto Dig: " .. digError) end
+                    farmStatus("Farming", "Farming " .. name)
+                    task.wait(0.15)
                 end
             end
         end)
         if not ok and active() then
             warn("[BTH] Auto Farm:", failure)
-            -- Keep the actual failure visible and do not repeatedly issue failed actions.
             finishFarm(ticket, "Farm error: " .. tostring(failure):gsub("^.-:%d+: ", ""))
         end
     end)
 end)
 
--- Update the meter independently of the farming worker, including while converting.
+-- Independent, non-yielding stats display; includes the source for diagnosis.
 task.spawn(function()
     while gui.Parent do
-        local current, capacity = readPollen()
-        if current then
+        local current, capacity, source = readPollen()
+        if current ~= nil then
             pollenLabel.Text = string.format("Backpack: %.1f%%", math.clamp(current / capacity * 100, 0, 100))
         else
             pollenLabel.Text = "Backpack: --"
         end
-        task.wait(0.5)
+        sourceLabel.Text = "Stats: " .. source
+        task.wait(0.25)
     end
 end)
 
@@ -928,9 +1063,9 @@ gui.Destroying:Connect(function()
     State.dig = false
     State.farm = false
     farmGeneration += 1
-    generation += 1
+    for _, c in ipairs(optionConnections) do c:Disconnect() end
     if animationTween then animationTween:Cancel() end
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.0.7] Successfully loaded!")
+print("[BTH Hub v1.1.1] Successfully loaded!")
