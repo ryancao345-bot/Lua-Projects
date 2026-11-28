@@ -1,4 +1,4 @@
--- BTH Hub v1.2.4
+-- BTH Hub v1.3.0
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -440,7 +440,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.2.4", 5)
+infoRow(homePanel, "BTH Hub v1.3.0", 5)
 heading(farmLeft, "FARMING", 1)
 local setDigVisual
 local digError
@@ -1326,7 +1326,7 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
     if teleportBusy or not selectedField or not getField(selectedField) then
         State.farm = false
         setFarmVisual(false)
-        setStatus(teleportBusy and "Wait for hive teleport" or "Select an available field first")
+        setStatus(teleportBusy and "Wait for teleport" or "Select an available field first")
         return
     end
     setOpen(false)
@@ -1551,6 +1551,159 @@ makeButton(tpLeft, "Teleport to Hive", 2, function()
     end)
 end)
 
+-- Shop teleport destinations use the game's actual Shops registry and the
+-- Floor/Terrain references used by the native shop activation controller.
+do
+    local shopGroups = {
+        {panel=tpRight, title="EQUIPMENT & SPECIALTY SHOPS", order=1, entries={
+            {"BasicShop", "Basic Shop"},
+            {"ProShop", "Pro Shop"},
+            {"Mountaintop", "Mountain Top Shop"},
+            {"RedHQ", "Red HQ"},
+            {"BlueHQ", "Blue HQ"},
+            {"BadgeBearersGuild", "Badge Bearers Guild"},
+            {"MasterRoomShop", "Master Room Shop"},
+            {"LavaShop", "Lava Shop"},
+            {"DiamondMaskShop", "Diamond Mask Shop"},
+            {"GummyBearShop", "Gummy Bear Shop"},
+            {"CoconutShop", "Coconut Shop"},
+            {"Petal Shop", "Petal Shop"},
+            {"DapperItemShop", "Dapper Item Shop"},
+            {"DapperPlanterShop", "Dapper Planter Shop"},
+            {"CaveGuards", "Cave Guards"}
+        }},
+        {panel=tpLeft, title="DISPENSERS & OTHER SHOPS", order=3, entries={
+            {"EggDispenser", "Egg Dispenser"},
+            {"JellyDispenser", "Royal Jelly Dispenser"},
+            {"TicketDispenser", "Ticket Dispenser"},
+            {"GumdropDispenser", "Gumdrop Dispenser"},
+            {"TreatShop", "Treat Shop"},
+            {"MagicBeanDispenser", "Magic Bean Dispenser"},
+            {"StingerShop", "Stinger Shop"},
+            {"TicketShop", "Ticket Shop"},
+            {"RoboBearChallenge", "Robo Bear Shop"},
+            {"RebirthShop", "Rebirth Shop"},
+            {"Sticker-SeekerShop", "Sticker-Seeker Shop"}
+        }}
+    }
+
+    local function shopPart(shop)
+        for _, key in ipairs({"Floor", "Terrain"}) do
+            local part = shop:FindFirstChild(key)
+            if part and part:IsA("ObjectValue") then part = part.Value end
+            if part and part:IsA("BasePart") and part:IsDescendantOf(workspace) then
+                return part
+            end
+        end
+    end
+
+    local function shopDestination(part, root)
+        local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
+        local stand = (humanoid and humanoid.HipHeight or 2) + root.Size.Y * 0.5 + 0.2
+        local cf, half = part.CFrame, part.Size * 0.5
+        local verticalExtent = math.abs(cf.RightVector.Y)*half.X
+            + math.abs(cf.UpVector.Y)*half.Y + math.abs(cf.LookVector.Y)*half.Z
+        local top = part.Position.Y + verticalExtent
+        local bottom = part.Position.Y - verticalExtent
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = {root.Parent}
+        params.RespectCanCollide = true
+        params.IgnoreWater = true
+        -- Activation volumes may be invisible and non-colliding. Find a real
+        -- standing surface in or directly below the volume, not its roof.
+        local localUp = cf:VectorToObjectSpace(Vector3.yAxis)
+        local axis = math.abs(localUp.X) >= math.abs(localUp.Y) and math.abs(localUp.X) >= math.abs(localUp.Z) and 1
+            or (math.abs(localUp.Y) >= math.abs(localUp.Z) and 2 or 3)
+        local h = {half.X, half.Y, half.Z}
+        local horizontal = {}
+        for i=1,3 do if i ~= axis then table.insert(horizontal,i) end end
+        local samples = {{0,0}, {0.4,0}, {-0.4,0}, {0,0.4}, {0,-0.4}, {0.4,0.4}, {-0.4,0.4}, {0.4,-0.4}, {-0.4,-0.4}}
+        for _, sample in ipairs(samples) do
+            local coords = {0,0,0}
+            coords[horizontal[1]] = sample[1]*h[horizontal[1]]
+            coords[horizontal[2]] = sample[2]*h[horizontal[2]]
+            local p = cf:PointToWorldSpace(Vector3.new(coords[1],coords[2],coords[3]))
+            local startY = part.CanCollide and (top+0.2) or (top-0.15)
+            local hit = workspace:Raycast(Vector3.new(p.X,startY,p.Z), Vector3.new(0,-(startY-bottom+8),0),params)
+            if hit and hit.Normal.Y > 0.5 then
+                local destination = hit.Position + Vector3.new(0,stand,0)
+                local localPos = cf:PointToObjectSpace(destination)
+                local v = {localPos.X,localPos.Y,localPos.Z}
+                if math.abs(v[horizontal[1]]) <= h[horizontal[1]]+0.5
+                    and math.abs(v[horizontal[2]]) <= h[horizontal[2]]+0.5
+                    and destination.Y >= bottom-0.5 and destination.Y <= top+14 then
+                    return CFrame.new(destination)
+                end
+            end
+        end
+        return nil
+    end
+
+    local function teleportShop(id, label)
+        if State.farm then setStatus("Disable Auto Farm before teleporting"); return end
+        if teleportBusy then return end
+        teleportBusy = true
+        setStatus("Finding " .. label .. "...")
+        task.spawn(function()
+            local ok, err = pcall(function()
+                local folder = workspace:FindFirstChild("Shops")
+                local shop = folder and folder:FindFirstChild(id)
+                if not shop then setStatus(label .. " not available"); return end
+                local placeValue = game:GetService("ReplicatedFirst"):FindFirstChild("PlaceType")
+                local placeType = placeValue and placeValue:IsA("StringValue") and placeValue.Value or "Main"
+                if placeType == "" then placeType = "Main" end
+                local shopPlace = shop:FindFirstChild("PlaceType")
+                local requiredPlace = shopPlace and shopPlace:IsA("StringValue") and shopPlace.Value or "Main"
+                if placeType ~= requiredPlace then setStatus(label .. " is in " .. requiredPlace); return end
+                local rebirthOnly = shop:FindFirstChild("RebirthOnly")
+                if rebirthOnly and rebirthOnly:IsA("BoolValue") and rebirthOnly.Value then
+                    local shared = game:GetService("ReplicatedStorage"):FindFirstChild("Shared")
+                    local config = shared and shared:FindFirstChild("Config")
+                    local access = config and config:FindFirstChild("TestPlaceAccess")
+                    local enabled = false
+                    if access and access:IsA("ModuleScript") then
+                        local success, result = pcall(function() return require(access).AreRebirthsEnabled() end)
+                        enabled = success and result == true
+                    end
+                    if not enabled then setStatus("Rebirth Shop unavailable in this place"); return end
+                end
+                local root = liveRoot()
+                if not root then setStatus("Character not ready"); return end
+                local part = shopPart(shop)
+                if not part then setStatus("Shop floor not visible: " .. label); return end
+                local destination = shopDestination(part,root)
+                if not destination then setStatus("No safe standing surface: " .. label); return end
+                if not gui.Parent or State.farm then return end
+                root.CFrame = destination
+                root.AssemblyLinearVelocity = Vector3.zero
+                task.wait(0.5)
+                if not gui.Parent then return end
+                if root.Parent and (root.Position-destination.Position).Magnitude <= 10 then
+                    setStatus("Reached " .. label)
+                else
+                    setStatus("Shop movement not confirmed: " .. label)
+                end
+            end)
+            teleportBusy = false
+            if not ok and gui.Parent then
+                setStatus("Shop teleport error")
+                warn("[BTH] Shop teleport:",err)
+            end
+        end)
+    end
+
+    for _, group in ipairs(shopGroups) do
+        heading(group.panel, group.title, group.order)
+        for i, entry in ipairs(group.entries) do
+            local id, label = entry[1], entry[2]
+            makeButton(group.panel, label, group.order+i, function()
+                teleportShop(id,label)
+            end)
+        end
+    end
+end
+
 switchTab("Home")
 local started = os.clock()
 task.spawn(function()
@@ -1655,4 +1808,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.2.4] Successfully loaded!")
+print("[BTH Hub v1.3.0] Successfully loaded!")
