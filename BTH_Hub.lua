@@ -1,4 +1,4 @@
--- BTH Hub v1.2.1
+-- BTH Hub v1.2.3
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -440,7 +440,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.2.1", 5)
+infoRow(homePanel, "BTH Hub v1.2.3", 5)
 heading(farmLeft, "FARMING", 1)
 local setDigVisual
 local digError
@@ -675,6 +675,24 @@ local function conversionActive()
         or (phase and phase:IsA("ValueBase") and phase.Value == "Making") or false
 end
 
+-- The native conversion worker creates HoneyBeam on the bee's attachment.
+-- Attachment1 points to the backpack for bag loads and to the balloon for
+-- balloon loads. The server clears the link immediately before awarding honey.
+local function backpackCarryLinks()
+    local character = Player.Character
+    local bees = workspace:FindFirstChild("Bees")
+    if not character or not bees then return nil end
+    local attachment = character:FindFirstChild("BodyBackAttachment", true)
+    if not attachment then return nil end
+    local count = 0
+    for _, object in ipairs(bees:GetDescendants()) do
+        if object:IsA("Beam") and object.Name == "HoneyBeam" and
+            object.Attachment1 == attachment then
+            count = count + 1
+        end
+    end
+    return count
+end
 local function goTo(destination, stillActive)
     if not stillActive() then return false, "Cancelled" end
     local root = liveRoot()
@@ -713,6 +731,7 @@ local selectedField
 local tokenRecords = {}
 local tokenTarget
 local tokenGoal
+local idlePatch = {zone=nil, target=nil, scanAt=0, checkAt=0, flowers={}, grid={}, deadline=0}
 local tokenStatus = infoRow(farmRight, "Token: --", 7)
 local espEnabled = true
 local espFolder = Instance.new("Folder")
@@ -756,11 +775,26 @@ local function isToken(part, trustedFolder)
     -- Only relax the metadata requirement inside a dedicated token container.
     return trustedFolder == true and part.Anchored and not part.CanCollide
 end
+-- Visual lifetime is separate from pickup eligibility. Collected tokens
+-- remain in the world while the native animator lifts, rotates and shrinks them.
+local function tokenVisualPresent(record)
+    if not record or tokenRecords[record.part] ~= record then return false end
+    local part = record.part
+    if part.Parent ~= record.parent or not part:IsDescendantOf(workspace)
+        or tokenId(part) ~= record.id then return false end
+    -- Roblox clamps part dimensions above zero; the animator requests zero at
+    -- its final frame. For transparent-bodied tokens, retain visible decals.
+    if part.Size.Magnitude <= 0.01 then return false end
+    if part.Transparency < 1 then return true end
+    for _, child in ipairs(part:GetChildren()) do
+        if child:IsA("Decal") and child.Texture ~= "" and child.Transparency < 1 then
+            return true
+        end
+    end
+    return false
+end
 local function liveToken(record)
-    return record and tokenRecords[record.part] == record
-        and record.part:IsDescendantOf(workspace)
-        and tokenId(record.part) == record.id
-        and not record.retired
+    return tokenVisualPresent(record) and not record.retired and visibleDecal(record.part)
 end
 local tokenScanLabel = infoRow(farmRight, "Detected: --", 8)
 local tokenFolders = {}
@@ -824,7 +858,7 @@ local function refreshTokens()
             tokenRecords[part] = record
         end
         if part.Position.Y - record.origin.Y > 0.65 then record.retired = true end
-        if espEnabled and not record.retired then ensureBox(record) else removeBox(record) end
+        if espEnabled and tokenVisualPresent(record) then ensureBox(record) else removeBox(record) end
     end
     for _, folder in ipairs(tokenFolders) do
         if folder:IsDescendantOf(workspace) then
@@ -835,7 +869,7 @@ local function refreshTokens()
     local total, fieldCount = 0, 0
     local zone = selectedField and getField(selectedField)
     for part, record in pairs(tokenRecords) do
-        if not seen[part] then
+        if not tokenVisualPresent(record) then
             removeRecord(part)
         elseif liveToken(record) then
             total = total + 1
@@ -865,13 +899,14 @@ task.spawn(function()
     end
 end)
 connect(RunService.RenderStepped, function()
-    for _, record in pairs(tokenRecords) do
-        if record.proxy then
-            if liveToken(record) then
-                record.proxy.CFrame = record.part.CFrame
-                record.proxy.Size = record.part.Size + Vector3.new(0.15, 0.15, 0.15)
-            else
-                removeBox(record)
+    for part, record in pairs(tokenRecords) do
+        if not tokenVisualPresent(record) then
+            removeRecord(part)
+        else
+            if part.Position.Y - record.origin.Y > 0.65 then record.retired = true end
+            if record.proxy then
+                record.proxy.CFrame = part.CFrame
+                record.proxy.Size = part.Size + Vector3.new(0.15, 0.15, 0.15)
             end
         end
     end
@@ -886,6 +921,115 @@ local function eligibleToken(record, zone, root)
 end
 local function tokenPriority(record)
     return record.name:lower() == "token link" and 1 or 0
+end
+-- FlowerRegistry generates FP<zoneID>-<x>-<z> parts at 4-stud intervals.
+-- A full flower is 2.5 studs tall; depletion scales its height down to 0.05.
+-- Inspect replicated geometry only, never change flower parts or server state.
+local function clearIdlePatch()
+    idlePatch.target = nil
+    idlePatch.checkAt = 0
+    idlePatch.deadline = 0
+end
+local function refreshIdleFlowers(zone, now)
+    if idlePatch.zone == zone and now < idlePatch.scanAt then return end
+    if idlePatch.zone ~= zone then clearIdlePatch() end
+    idlePatch.zone = zone
+    idlePatch.scanAt = now + 2
+    table.clear(idlePatch.flowers)
+    table.clear(idlePatch.grid)
+    local folder = workspace:FindFirstChild("Flowers")
+    local idObject = zone:FindFirstChild("ID")
+    local zoneID = idObject and idObject:IsA("ValueBase") and tonumber(idObject.Value)
+        or tonumber(zone:GetAttribute("ID"))
+    if not folder or not zoneID then return end
+    local circle = zone:FindFirstChild("Circle", true)
+    local circular = (circle and circle:IsA("BoolValue") and circle.Value)
+        or zone:GetAttribute("Circle") == true
+    local half = zone.Size * 0.5
+    for _, part in ipairs(folder:GetChildren()) do
+        if part:IsA("BasePart") then
+            local id, x, z = part.Name:match("^FP(%d+)%-(%d+)%-(%d+)$")
+            if tonumber(id) == zoneID then
+                x, z = tonumber(x), tonumber(z)
+                local localPos = zone.CFrame:PointToObjectSpace(part.Position)
+                if math.abs(localPos.X) <= half.X and math.abs(localPos.Z) <= half.Z
+                    and (not circular or Vector2.new(localPos.X, localPos.Z).Magnitude <= math.min(half.X, half.Z)) then
+                    local entry = {part=part, x=x, z=z}
+                    idlePatch.flowers[#idlePatch.flowers+1] = entry
+                    idlePatch.grid[x .. ":" .. z] = entry
+                end
+            end
+        end
+    end
+end
+local function flowerFill(entry)
+    if not entry or not entry.part.Parent then return 0 end
+    -- The server keeps exact pollen separately; replicated height is a visual estimate.
+    return entry.part.Size.Y <= 0.06 and 0 or math.clamp(entry.part.Size.Y / 2.5, 0, 1)
+end
+local function patchFill(entry)
+    local total = 0
+    -- Score a 3x3 patch rather than a single healthy flower amid depleted tiles.
+    for dx = -1, 1 do
+        for dz = -1, 1 do
+            total = total + flowerFill(idlePatch.grid[(entry.x+dx) .. ":" .. (entry.z+dz)])
+        end
+    end
+    return total / 9
+end
+local function idleStep(zone, root, now)
+    refreshIdleFlowers(zone, now)
+    local target = idlePatch.target
+    if target then
+        if not target.part.Parent or not inField(zone, target.part.Position) then
+            clearIdlePatch()
+        elseif horizontalDistance(root.Position, target.part.Position) > 1.5 then
+            if now < idlePatch.deadline then
+                tokenGoal = target.part.Position
+                return
+            end
+            clearIdlePatch()
+        else
+            tokenGoal = nil
+            if now < idlePatch.checkAt then return end
+            idlePatch.checkAt = now + 0.8
+            if flowerFill(target) > 0.10 and patchFill(target) >= 0.28 then return end
+            clearIdlePatch()
+        end
+    end
+    if now < idlePatch.checkAt then tokenGoal = nil; return end
+    idlePatch.checkAt = now + 0.8
+    local nearest, nearestDistance = nil, math.huge
+    local best, bestScore = nil, -math.huge
+    for _, entry in ipairs(idlePatch.flowers) do
+        local part = entry.part
+        if part.Parent and inField(zone, part.Position) then
+            local distance = horizontalDistance(root.Position, part.Position)
+            if distance < nearestDistance then nearest, nearestDistance = entry, distance end
+            if flowerFill(entry) >= 0.20 then
+                local fill = patchFill(entry)
+                if fill >= 0.18 then
+                    -- Prefer a healthy cluster; modest distance penalty avoids long trips.
+                    local score = fill - math.min(distance, 120) * 0.002 + math.random() * 0.025
+                    if score > bestScore then best, bestScore = entry, score end
+                end
+            end
+        end
+    end
+    if nearest and nearestDistance <= 3 and flowerFill(nearest) > 0.10 and patchFill(nearest) >= 0.28 then
+        best = nearest
+    end
+    if best then
+        idlePatch.target = best
+        local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
+        local speed = humanoid and math.max(humanoid.WalkSpeed, 4) or 16
+        local distance = horizontalDistance(root.Position, best.part.Position)
+        idlePatch.deadline = now + math.clamp(distance / speed * 2 + 2, 3, 20)
+        tokenGoal = distance > 1.5 and best.part.Position or nil
+    else
+        -- No usable replicated flowers: stay put and check again for regrowth.
+        tokenGoal = nil
+    end
 end
 -- Called only from the existing farm controller; native walking/pickup,
 -- no touch simulation and no additional server calls.
@@ -925,25 +1069,28 @@ local function collectStep(zone, root)
         end
     end
     if best then
+        clearIdlePatch()
         local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
         local speed = humanoid and math.max(humanoid.WalkSpeed, 4) or 16
         tokenTarget = {record=best, deadline=now + math.clamp(bestDistance / speed * 2 + 2, 3, 20)}
         tokenGoal = best.origin
         tokenStatus.Text = "Token: " .. best.name
     else
-        -- Idle in the field center, as in BSSA, without repeated teleports.
-        tokenGoal = horizontalDistance(root.Position, zone.Position) > 2 and zone.Position or nil
+        idleStep(zone, root, now)
         tokenStatus.Text = "Token: Waiting"
     end
 end
 local function cleanupTokens()
     resetTokenTarget()
+    clearIdlePatch()
+    table.clear(idlePatch.flowers)
+    table.clear(idlePatch.grid)
     for part in pairs(tokenRecords) do removeRecord(part) end
     if espFolder.Parent then espFolder:Destroy() end
 end
 
 local function farmStatus(phase, message)
-    if phase ~= "Farming" then resetTokenTarget() end
+    if phase ~= "Farming" then resetTokenTarget(); clearIdlePatch() end
     State.phase = phase
     phaseLabel.Text = "Phase: " .. phase
     modeLabel.Text = "Mode: " .. phase
@@ -998,6 +1145,7 @@ local function finishFarm(ticket, message)
     if farmGeneration ~= ticket or not gui.Parent then return end
     State.farm = false
     resetTokenTarget()
+    clearIdlePatch()
     cancelConversionWorker()
     unlockMovement()
     State.phase = "Idle"
@@ -1111,6 +1259,7 @@ end
 setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
     farmGeneration += 1
     resetTokenTarget()
+    clearIdlePatch()
     cancelConversionWorker()
     local ticket = farmGeneration
     if not value then
@@ -1187,6 +1336,9 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
                     local requestDone = startedConversion
                     local requestFailure
                     local watchingConversion = true
+                    local zeroSince, lastBagLinkAt, sawBagLink = nil, nil, false
+                    local previousLinks
+                    local lastHoney
                     if not startedConversion then
                         setStatus("Starting honey conversion")
                         conversionWorker = task.spawn(function()
@@ -1204,18 +1356,49 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
                     end
                     while active() do
                         local pollen = readPollen()
-                        -- Empty backpack always wins, even with a pending command,
-                        -- an active conversion flag, or a nonempty hive balloon.
-                        if pollen ~= nil and pollen <= 0 then break end
+                        local now = os.clock()
                         if not liveRoot() then error("Character unavailable during conversion") end
-                        if pollen ~= nil and previous ~= nil and pollen < previous then
-                            lastProgress = os.clock()
-                            startedConversion = true
+                        local links = backpackCarryLinks()
+                        local making = conversionActive()
+                        if links and links > 0 then
+                            sawBagLink = true
+                            lastBagLinkAt = now
+                        end
+                        if links ~= previousLinks then lastProgress = now end
+                        previousLinks = links
+                        -- Honey progress keeps the safe fallback alive when the
+                        -- player's bee visuals are hidden or missing.
+                        local stats = Player:FindFirstChild("CoreStats")
+                        local honey = stats and stats:FindFirstChild("Honey")
+                        local honeyValue = honey and honey:IsA("ValueBase") and tostring(honey.Value) or nil
+                        if honeyValue and lastHoney and honeyValue ~= lastHoney then lastProgress = now end
+                        lastHoney = honeyValue
+                        if pollen ~= nil and previous ~= nil and pollen ~= previous then
+                            lastProgress = now
+                            if pollen < previous then startedConversion = true end
                         end
                         if pollen ~= nil then previous = pollen end
-                        if conversionActive() then startedConversion = true end
+                        if making then startedConversion = true end
+                        if pollen ~= nil and pollen <= 0 then
+                            zeroSince = zeroSince or now
+                            -- Wait for bag-source links to clear, then allow time
+                            -- for the server's honey award and replication to settle.
+                            -- Do not wait for balloon-source beams. If no bag link was
+                            -- observed, require native conversion completion instead.
+                            local quiet = now - math.max(zeroSince, lastBagLinkAt or zeroSince) >= 1.5
+                            if quiet and ((links == 0 and sawBagLink) or (not making and (links == nil or links == 0))) then
+                                break
+                            end
+                            if not sawBagLink then
+                                setStatus("Backpack empty - waiting for conversion confirmation")
+                            else
+                                setStatus("Backpack empty - finishing bee loads (" .. tostring(links or "?") .. ")")
+                            end
+                        else
+                            zeroSince = nil
+                        end
                         if startedConversion then
-                            setStatus("Converting pollen at hive")
+                            if not zeroSince then setStatus("Converting pollen at hive") end
                         elseif requestDone and requestFailure then
                             error(requestFailure)
                         elseif os.clock()-lastProgress > 15 then
@@ -1415,4 +1598,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.2.1] Successfully loaded!")
+print("[BTH Hub v1.2.3] Successfully loaded!")
