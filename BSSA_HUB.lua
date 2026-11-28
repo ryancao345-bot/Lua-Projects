@@ -9,7 +9,7 @@
 -- PART 1: SERVICES, CONFIGURATION & STATE
 -- ============================================================
 
-local HUB_VERSION = "2.2.87"
+local HUB_VERSION = "2.2.88"
 local HUB_BUILD = "Glitch Challenge"
 
 local Players = game:GetService("Players")
@@ -2064,6 +2064,7 @@ local function makeToggle(parent, title, order, callback)
 end
 
 local releaseSpeedBuff
+local setFarmDigVisual, setGlitchDigVisual
 -- Glitch Challenge: independent controls, no field anchor required.
 do
     local panel = makePanel(glitchPage)
@@ -2108,6 +2109,13 @@ do
         while State.active do
             task.wait(0.1)
             applySpeedBuff()
+        end
+    end)
+
+    setGlitchDigVisual = makeToggle(panel, "Auto Dig", 6, function(value)
+        State.dig = value
+        if value and setFarmDigVisual then
+            setFarmDigVisual(false)
         end
     end)
 
@@ -2331,8 +2339,11 @@ setFarmVisual = makeToggle(farmLeft, "Autofarm", 3, function(value)
     end
 end)
 
-makeToggle(farmLeft, "Auto Dig", 4, function(value)
+setFarmDigVisual = makeToggle(farmLeft, "Auto Dig", 4, function(value)
     State.dig = value
+    if value and setGlitchDigVisual then
+        setGlitchDigVisual(false)
+    end
 end)
 
 local hphLabel = infoRow(farmLeft, "Honey / Hour: Off", 5)
