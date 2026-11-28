@@ -9,7 +9,7 @@
 -- PART 1: SERVICES, CONFIGURATION & STATE
 -- ============================================================
 
-local HUB_VERSION = "2.2.91"
+local HUB_VERSION = "2.2.92"
 local HUB_BUILD = "Glitch Challenge"
 
 local Players = game:GetService("Players")
@@ -2617,7 +2617,8 @@ do
     end)
 end
 
--- Visual-only token ESP: camera-facing cyan frames with dark contrast borders.
+-- Visual-only token ESP: invisible, non-colliding sizing proxies keep the
+-- wireframe slightly larger than the real parts without changing game objects.
 do
     local tokenBoxes = {}
     local espFolder = Instance.new("Folder")
@@ -2651,43 +2652,17 @@ do
         proxy.CanQuery = false
         proxy.Transparency = 1
         proxy.CastShadow = false
-        proxy.Size = part.Size + Vector3.new(0.35, 0.35, 0.35)
+        proxy.Size = part.Size + Vector3.new(0.15, 0.15, 0.15)
         proxy.CFrame = part.CFrame
         proxy.Parent = espFolder
 
-        local box = Instance.new("BillboardGui")
+        local box = Instance.new("SelectionBox")
         box.Name = "BSSA_ESP_Box"
         box.Adornee = proxy
-        box.AlwaysOnTop = true
-        box.LightInfluence = 0
-        box.Size = UDim2.fromScale(2.4, 2.4)
+        box.Color3 = Color3.fromRGB(255, 0, 255)
+        box.SurfaceTransparency = 1
+        box.LineThickness = 0.08
         box.Parent = gui
-        local frame = Instance.new("Frame")
-        frame.Size = UDim2.fromScale(1, 1)
-        frame.BackgroundTransparency = 1
-        frame.BorderSizePixel = 0
-        frame.Parent = box
-        local function segment(x, y, w, h, ax, ay)
-            local dark = Instance.new("Frame")
-            dark.AnchorPoint = Vector2.new(ax, ay)
-            dark.Position = UDim2.fromScale(x, y)
-            dark.Size = w and UDim2.new(w, 0, 0, 7) or UDim2.new(0, 7, h, 0)
-            dark.BackgroundColor3 = Color3.fromRGB(12, 15, 22)
-            dark.BorderSizePixel = 0
-            dark.Parent = frame
-            local bright = Instance.new("Frame")
-            bright.Position = UDim2.fromOffset(2, 2)
-            bright.Size = UDim2.new(1, -4, 1, -4)
-            bright.BackgroundColor3 = Color3.fromRGB(65, 255, 255)
-            bright.BorderSizePixel = 0
-            bright.Parent = dark
-        end
-        for _, x in ipairs({0, 1}) do
-            for _, y in ipairs({0, 1}) do
-                segment(x, y, 0.36, nil, x, y)
-                segment(x, y, nil, 0.36, x, y)
-            end
-        end
         return {part = part, proxy = proxy, box = box}
     end
 
@@ -2711,8 +2686,7 @@ do
                         tokenBoxes[token] = entry
                     end
                     if entry then
-                        local diameter = math.max(part.Size.X, part.Size.Y, part.Size.Z) + 0.45
-                        entry.box.Size = UDim2.fromScale(diameter, diameter)
+                        entry.proxy.Size = part.Size + Vector3.new(0.15, 0.15, 0.15)
                     end
                 end
             end
@@ -2725,7 +2699,7 @@ do
         end
     end
 
-    -- Follow token position every rendered frame; billboard faces the camera.
+    -- Follow token rotation every rendered frame for smooth outlines.
     connect(RunService.RenderStepped, function()
         if not State.active then return end
         for token, entry in pairs(tokenBoxes) do
