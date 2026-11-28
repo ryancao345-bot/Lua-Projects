@@ -1,4 +1,4 @@
--- BTH Hub v1.1.4
+-- BTH Hub v1.1.5
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -440,7 +440,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.1.4", 5)
+infoRow(homePanel, "BTH Hub v1.1.5", 5)
 heading(farmLeft, "FARMING", 1)
 local setDigVisual
 local digError
@@ -696,6 +696,14 @@ local cycleLabel = infoRow(farmRight, "Cycles: 0", 4)
 local phaseLabel = infoRow(farmRight, "Phase: Idle", 5)
 local sourceLabel = infoRow(farmRight, "Stats: Waiting", 6)
 local farmGeneration = 0
+local conversionWorker
+local function cancelConversionWorker()
+    local worker = conversionWorker
+    conversionWorker = nil
+    if worker and coroutine.status(worker) ~= "dead" then
+        pcall(task.cancel, worker)
+    end
+end
 local teleportBusy = false
 local setFarmVisual
 local farmCycles = 0
@@ -745,6 +753,7 @@ end
 local function finishFarm(ticket, message)
     if farmGeneration ~= ticket or not gui.Parent then return end
     State.farm = false
+    cancelConversionWorker()
     unlockMovement()
     State.phase = "Idle"
     setFarmVisual(false)
@@ -856,6 +865,7 @@ end
 
 setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
     farmGeneration += 1
+    cancelConversionWorker()
     local ticket = farmGeneration
     if not value then
         finishFarm(ticket, "Auto Farm stopped")
@@ -921,19 +931,36 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
                     if not destination then error(reason or "Claim a hive first") end
                     if not move(destination, "Hive return") then return end
                     farmStatus("Converting", "Converting pollen at hive")
-                    -- Refresh stats after arrival; send the normal toggle only once.
+                    -- Never block the state controller on the conversion command.
+                    -- Its completion is not a prerequisite for returning to the field.
                     local remaining = readPollen()
                     if remaining == nil then error("Backpack stats unavailable at hive") end
-                    if remaining > 0 and not conversionActive() then
-                        local sent, why = requestConversion(active)
-                        if not active() then return end
-                        if not sent then error(why) end
-                    end
                     local previous = remaining
                     local lastProgress = os.clock()
                     local startedConversion = conversionActive() or remaining <= 0
+                    local requestDone = startedConversion
+                    local requestFailure
+                    local watchingConversion = true
+                    if not startedConversion then
+                        setStatus("Starting honey conversion")
+                        conversionWorker = task.spawn(function()
+                            local callOK, sent, why = pcall(requestConversion, function()
+                                return active() and watchingConversion
+                            end)
+                            if not active() or not watchingConversion then return end
+                            if not callOK then
+                                requestFailure = tostring(sent)
+                            elseif not sent then
+                                requestFailure = tostring(why or "Honey command failed")
+                            end
+                            requestDone = true
+                        end)
+                    end
                     while active() do
                         local pollen = readPollen()
+                        -- Empty backpack always wins, even with a pending command,
+                        -- an active conversion flag, or a nonempty hive balloon.
+                        if pollen ~= nil and pollen <= 0 then break end
                         if not liveRoot() then error("Character unavailable during conversion") end
                         if pollen ~= nil and previous ~= nil and pollen < previous then
                             lastProgress = os.clock()
@@ -941,17 +968,19 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
                         end
                         if pollen ~= nil then previous = pollen end
                         if conversionActive() then startedConversion = true end
-                        -- The game can keep making honey from the hive balloon after
-                        -- the backpack is empty. Return immediately; walking out of the
-                        -- hive area lets the server end conversion normally.
-                        if pollen ~= nil and pollen <= 0 then break end
-                        if not startedConversion and os.clock()-lastProgress > 15 then
-                            error("Honey making did not start")
+                        if startedConversion then
+                            setStatus("Converting pollen at hive")
+                        elseif requestDone and requestFailure then
+                            error(requestFailure)
+                        elseif os.clock()-lastProgress > 15 then
+                            error(requestDone and "Honey making did not start" or "Honey command stalled")
                         end
                         if os.clock()-lastProgress > 90 then error("Conversion stalled") end
                         task.wait(0.25)
                     end
+                    watchingConversion = false
                     if not active() then return end
+                    cancelConversionWorker()
                     farmCycles += 1
                     cycleLabel.Text = "Cycles: " .. farmCycles
                     zone = getField(name)
@@ -1131,10 +1160,11 @@ gui.Destroying:Connect(function()
     State.dig = false
     State.farm = false
     farmGeneration += 1
+    cancelConversionWorker()
     unlockMovement()
     for _, c in ipairs(optionConnections) do c:Disconnect() end
     if animationTween then animationTween:Cancel() end
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.1.4] Successfully loaded!")
+print("[BTH Hub v1.1.5] Successfully loaded!")
