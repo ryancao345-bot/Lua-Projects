@@ -1,4 +1,4 @@
--- BTH Hub v1.0.5
+-- BTH Hub v1.0.6
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -438,7 +438,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.0.5", 5)
+infoRow(homePanel, "BTH Hub v1.0.6", 5)
 heading(farmLeft, "FARMING", 1)
 local generation = 0
 local setDigVisual
@@ -468,80 +468,141 @@ setDigVisual = makeToggle(farmLeft, "Auto Dig", 2, function(value)
         end
     end)
 end)
--- Hive teleport: look up the current claim at click time.
+-- Hive teleport: resolve the current claim using the game's hive identifiers.
 local function getHiveDestination()
-    local platforms = workspace:FindFirstChild("HivePlatforms", true)
+    local platforms = workspace:FindFirstChild("HivePlatforms")
+        or workspace:FindFirstChild("HivePlatforms", true)
+    if not platforms then
+        return nil, "HivePlatforms not visible on client"
+    end
 
-    local honeycombRef = Player:FindFirstChild("Honeycomb")
-    local honeycomb = honeycombRef and honeycombRef:IsA("ObjectValue")
-        and honeycombRef.Value
+    local function destination(platform, method)
+        if not platform or platform.Parent ~= platforms then return nil end
+        local marker = platform:FindFirstChild("HiveRespawnPoint")
+        if marker and marker:IsA("BasePart") then
+            return CFrame.new(marker.Position + Vector3.new(0, 4, 0)), method
+        end
+        return nil
+    end
 
-    local candidates = {}
-    if platforms then
+    local function byId(id, method)
+        if typeof(id) == "Instance" then id = id.Name end
+        if type(id) ~= "number" and type(id) ~= "string" then return nil end
+        local name = tostring(id)
+        local number = tonumber(name) or tonumber(name:match("^Hive(%d+)$"))
+        local platform = platforms:FindFirstChild(name)
+        if not platform and number and number >= 1 and number % 1 == 0 then
+            platform = platforms:FindFirstChild("Hive" .. tostring(number))
+        end
+        return destination(platform, method)
+    end
+
+    -- The exported game first matches Player.Honeycomb.Value.Name to the slot.
+    local ref = Player:FindFirstChild("Honeycomb")
+    local honeycomb = ref and ref:IsA("ObjectValue") and ref.Value
+    if honeycomb then
+        local cf, method = byId(honeycomb, "Honeycomb name")
+        if cf then return cf, method end
+    end
+
+    for _, platform in ipairs(platforms:GetChildren()) do
+        local owner = platform:FindFirstChild("PlayerRef")
+        local hive = platform:FindFirstChild("Honeycomb") or platform:FindFirstChild("Hive")
+        if (owner and owner:IsA("ObjectValue") and owner.Value == Player)
+            or (honeycomb and hive and hive:IsA("ObjectValue") and hive.Value == honeycomb) then
+            local cf, method = destination(platform, "Ownership reference")
+            if cf then return cf, method end
+        end
+    end
+
+    -- The server stores the claimed slot in Transient.ClaimedHive.
+    -- Read the already-loaded client stats; never modify them.
+    local rs = game:GetService("ReplicatedStorage")
+    local client = rs:FindFirstChild("Client")
+    local systems = client and client:FindFirstChild("Systems")
+    local cache = systems and systems:FindFirstChild("ClientStatCache")
+    local claimedId
+    if cache and cache:IsA("ModuleScript") then
+        local ok, value = pcall(function()
+            local module = require(cache)
+            local stats
+            if type(module.Peek) == "function" then
+                stats = module:Peek()
+            end
+            if not stats and type(module.Get) == "function" then
+                stats = module:Get()
+            end
+            return stats and stats.Transient and stats.Transient.ClaimedHive
+        end)
+        if ok then claimedId = value end
+        local cf, method = byId(claimedId, "ClaimedHive stat")
+        if cf then return cf, method end
+    end
+
+    -- The game's claim handler also writes the exact username on the hive pad.
+    for _, platform in ipairs(platforms:GetChildren()) do
+        for _, object in ipairs(platform:GetDescendants()) do
+            if object:IsA("TextLabel") and object.Text == Player.Name then
+                local cf, method = destination(platform, "Hive nameplate")
+                if cf then return cf, method end
+            end
+        end
+    end
+
+    -- A personal spawn is useful only if it belongs to a hive platform.
+    local spawn = Player.RespawnLocation
+    if spawn then
         for _, platform in ipairs(platforms:GetChildren()) do
-            candidates[#candidates + 1] = platform
-        end
-    end
-    local seen = {}
-    for _, object in ipairs(workspace:GetDescendants()) do
-        if object.Name == "PlayerRef" and object:IsA("ObjectValue") and object.Value == Player then
-            local parent = object.Parent
-            if parent and not seen[parent] then
-                seen[parent] = true
-                candidates[#candidates + 1] = parent
+            if spawn:IsDescendantOf(platform) then
+                local cf, method = destination(platform, "Hive spawn")
+                if cf then return cf, method end
             end
-        end
-    end
-    for _, platform in ipairs(candidates) do
-        local playerRef = platform:FindFirstChild("PlayerRef")
-        local hiveRef = platform:FindFirstChild("Hive")
-        local ownsPlatform = playerRef and playerRef:IsA("ObjectValue")
-            and playerRef.Value == Player
-        local ownsHive = honeycomb and hiveRef and hiveRef:IsA("ObjectValue")
-            and hiveRef.Value == honeycomb
-
-        if ownsPlatform or ownsHive then
-            local marker = platform:FindFirstChild("HiveRespawnPoint", true)
-            if marker and marker:IsA("BasePart") then
-                return marker.CFrame + Vector3.new(0, 3, 0)
-            end
-            local base = platform:FindFirstChild("Platform")
-            if base and base:IsA("BasePart") then
-                return base.CFrame + Vector3.new(0, 3, 0)
-            end
-            -- Continue checking other matching candidates.
         end
     end
 
-    return nil, "Owned hive destination not found"
+    if claimedId then
+        return nil, "Claimed slot " .. tostring(claimedId) .. " has no visible marker"
+    end
+    return nil, "HivePlatforms found; no matching claim on client"
 end
 
 heading(tpLeft, "FIELD & HIVE", 1)
+local teleportBusy = false
 makeButton(tpLeft, "Teleport to Hive", 2, function()
-    local character = Player.Character
-    local root = character and character:FindFirstChild("HumanoidRootPart")
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    if not root or not humanoid or humanoid.Health <= 0 then
-        setStatus("Character not ready")
-        return
-    end
-
-    local destination, reason = getHiveDestination()
-    if not destination then
-        setStatus(reason)
-        return
-    end
-
-    local ok, err = pcall(function()
-        root.CFrame = destination
-        root.AssemblyLinearVelocity = Vector3.zero
+    if teleportBusy then return end
+    teleportBusy = true
+    setStatus("Finding claimed hive...")
+    task.spawn(function()
+        local ok, err = pcall(function()
+            local destination, method = getHiveDestination()
+            if not gui.Parent then return end
+            if not destination then
+                setStatus(method)
+                return
+            end
+            local character = Player.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if not root or not humanoid or humanoid.Health <= 0 then
+                setStatus("Character not ready")
+                return
+            end
+            root.CFrame = destination
+            root.AssemblyLinearVelocity = Vector3.zero
+            task.wait(0.5)
+            if not gui.Parent then return end
+            if root.Parent and (root.Position - destination.Position).Magnitude <= 15 then
+                setStatus("Hive reached (" .. method .. ")")
+            else
+                setStatus("Hive found; movement not confirmed")
+            end
+        end)
+        teleportBusy = false
+        if not ok and gui.Parent then
+            setStatus("Hive teleport error")
+            warn("[BTH] Hive teleport:", err)
+        end
     end)
-    if ok then
-        setStatus("Hive teleport requested")
-    else
-        setStatus("Hive teleport error")
-        warn(err)
-    end
 end)
 
 switchTab("Home")
@@ -643,4 +704,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.0.5] Successfully loaded!")
+print("[BTH Hub v1.0.6] Successfully loaded!")
