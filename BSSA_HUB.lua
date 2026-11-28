@@ -9,7 +9,7 @@
 -- PART 1: SERVICES, CONFIGURATION & STATE
 -- ============================================================
 
-local HUB_VERSION = "2.2.89"
+local HUB_VERSION = "2.2.90"
 local HUB_BUILD = "Glitch Challenge"
 
 local Players = game:GetService("Players")
@@ -2065,7 +2065,7 @@ end
 
 local releaseSpeedBuff
 local setFarmDigVisual, setGlitchDigVisual
--- Glitch Challenge: independent controls, no field anchor required.
+-- Glitch Challenge: independent controls, links restricted to current field.
 do
     local panel = makePanel(glitchPage)
     local links, stingers = false, false
@@ -2165,11 +2165,25 @@ do
                 local ok, err = pcall(function()
                     local root = getRoot()
                     if not root then return end
+                    local fields = Workspace:FindFirstChild("Fields")
+                    local box
+                    if fields then
+                        for _, field in ipairs(fields:GetChildren()) do
+                            local candidate = field:FindFirstChild("FieldBox")
+                            if candidate and candidate:IsA("BasePart")
+                                and insideFieldBoxXZ(root.Position, candidate) then
+                                box = candidate
+                                break
+                            end
+                        end
+                    end
+                    if not box then return end
                     local best, distance = nil, math.huge
                     for token, data in pairs(tokenIndex) do
                         if token.Parent == Tokens and tokenAllowed(token)
                             and tokenDisplayName(token):lower() == "token link"
                             and tokenAlive(data.hitbox, data.visual)
+                            and insideFieldBoxXZ(data.hitbox.Position, box)
                             and (retry[token] or 0) <= os.clock() then
                             local d = distanceSquared(root.Position, data.hitbox.Position)
                             if d < distance then best, distance = data, d end
@@ -2180,7 +2194,10 @@ do
                     local deadline = os.clock() + 0.35
                     repeat
                         if not available() or generation ~= ticket or getRoot() ~= root
-                            or not tokenAlive(best.hitbox, best.visual) then break end
+                            or not box.Parent
+                            or not insideFieldBoxXZ(root.Position, box)
+                            or not tokenAlive(best.hitbox, best.visual)
+                            or not insideFieldBoxXZ(best.hitbox.Position, box) then break end
                         if not teleport(best.hitbox.CFrame) then break end
                         touchToken(best.hitbox)
                         RunService.Heartbeat:Wait()
