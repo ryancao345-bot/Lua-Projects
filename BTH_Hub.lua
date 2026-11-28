@@ -1,4 +1,4 @@
--- BTH Hub v1.4.1
+-- BTH Hub v1.4.2
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -373,6 +373,7 @@ local function makeButton(parent, title, order, callback)
     return button
 end
 
+local refreshMaster = function() end
 local function makeToggle(parent, title, order, callback)
     local enabled = false
 
@@ -420,14 +421,23 @@ local function makeToggle(parent, title, order, callback)
         knob.Position = enabled
             and UDim2.fromOffset(19, 3)
             or UDim2.fromOffset(3, 3)
+        refreshMaster()
+    end
+
+    -- Programmatic requests use exactly the same callback as individual clicks.
+    -- The visual-only setter remains available for automatic feature shutdowns.
+    local function request(value)
+        if enabled == value then return end
+        set(value)
+        callback(value)
+        refreshMaster()
     end
 
     connect(button.MouseButton1Click, function()
-        set(not enabled)
-        callback(enabled)
+        request(not enabled)
     end)
 
-    return set
+    return set, request
 end
 
 local homePage = addTab("Home", 1)
@@ -440,13 +450,13 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.4.1", 5)
+infoRow(homePanel, "BTH Hub v1.4.2", 5)
 heading(farmLeft, "FARMING", 1)
-local setDigVisual
+local setDigVisual, requestDig
 local digError
 -- The farm-specific check is assigned after the field and flower helpers load.
 local canDigFarm = function() return false end
-setDigVisual = makeToggle(farmLeft, "Auto Dig", 2, function(value)
+setDigVisual, requestDig = makeToggle(farmLeft, "Auto Dig", 2, function(value)
     State.dig = value
     digError = nil
     if not State.farm then
@@ -733,7 +743,7 @@ local function cancelConversionWorker()
     end
 end
 local teleportBusy = false
-local setFarmVisual
+local setFarmVisual, requestFarm
 local farmCycles = 0
 local selectedField
 -- Collectible visuals are created by CollectiblesAnimator in workspace.Collectibles.
@@ -931,7 +941,7 @@ local function refreshTokens()
     local bubbles = refreshBubbles(zone)
     tokenScanLabel.Text = string.format("Tokens: %d | Field: %d | Bubbles: %d", total, fieldCount, bubbles)
 end
-local setESP = makeToggle(farmLeft, "Token ESP", 5, function(value)
+local setESP, requestESP = makeToggle(farmLeft, "Token ESP", 5, function(value)
     espEnabled = value
     if not value then
         for _, record in pairs(tokenRecords) do removeBox(record) end
@@ -1609,7 +1619,7 @@ local function requestConversion(active)
     return ok, ok and nil or tostring(err)
 end
 
-setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
+setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 4, function(value)
     farmGeneration += 1
     resetTokenTarget()
     clearIdlePatch()
@@ -1831,6 +1841,56 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
         end
     end)
 end)
+
+-- Global master control: derived from actual feature state, never a fourth
+-- independent toggle. Partial state counts as OFF without disabling the others.
+local masterButton = create("TextButton", {
+    Size = UDim2.fromOffset(132, 27),
+    Position = UDim2.new(1, -225, 0.5, -13),
+    BackgroundColor3 = THEME.Control,
+    AutoButtonColor = false,
+    Text = "Enable All: OFF",
+    TextSize = 12,
+    Font = FONT_BOLD,
+    TextColor3 = THEME.Muted,
+    Parent = header
+}, 5)
+addStroke(masterButton)
+local function allEnabled()
+    return State.dig and State.farm and espEnabled
+end
+refreshMaster = function()
+    if not masterButton.Parent then return end
+    local enabled = allEnabled()
+    masterButton.Text = enabled and "Enable All: ON" or "Enable All: OFF"
+    masterButton.BackgroundColor3 = enabled and THEME.AccentDim or THEME.Control
+    masterButton.TextColor3 = enabled and THEME.Green or THEME.Muted
+end
+connect(masterButton.MouseButton1Click, function()
+    if allEnabled() then
+        -- Disable digging first so it cannot swing outside of farm mode.
+        requestDig(false)
+        requestFarm(false)
+        requestESP(false)
+    else
+        -- Do not partially start farming if its prerequisites are missing.
+        if not State.farm and (teleportBusy or not selectedField or not getField(selectedField)) then
+            setStatus(teleportBusy and "Wait for teleport" or "Select an available field first")
+            switchTab("Farming")
+            refreshMaster()
+            return
+        end
+        requestFarm(true)
+        -- If movement locking or another synchronous prerequisite failed,
+        -- preserve the original feature states and the farm error message.
+        if State.farm then
+            requestDig(true)
+            requestESP(true)
+        end
+    end
+    refreshMaster()
+end)
+refreshMaster()
 
 -- Independent, non-yielding stats display; includes the source for diagnosis.
 task.spawn(function()
@@ -2150,4 +2210,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.4.1] Successfully loaded!")
+print("[BTH Hub v1.4.2] Successfully loaded!")
