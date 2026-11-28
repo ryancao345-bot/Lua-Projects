@@ -1,4 +1,4 @@
--- BTH Hub v1.3.2
+-- BTH Hub v1.4.1
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -440,10 +440,12 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.3.2", 5)
+infoRow(homePanel, "BTH Hub v1.4.1", 5)
 heading(farmLeft, "FARMING", 1)
 local setDigVisual
 local digError
+-- The farm-specific check is assigned after the field and flower helpers load.
+local canDigFarm = function() return false end
 setDigVisual = makeToggle(farmLeft, "Auto Dig", 2, function(value)
     State.dig = value
     digError = nil
@@ -458,7 +460,12 @@ task.spawn(function()
     while gui.Parent do
         local character = Player.Character
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-        if State.dig and (not State.farm or State.phase == "Farming")
+        local allowed = not State.farm
+        if State.dig and State.farm and State.phase == "Farming" and humanoid and humanoid.Health > 0 then
+            local checked, result = pcall(canDigFarm)
+            allowed = checked and result == true
+        end
+        if State.dig and allowed
             and humanoid and humanoid.Health > 0 and character:FindFirstChild("HumanoidRootPart") then
             local ok, err = pcall(function() remote:FireServer(digPayload) end)
             if not ok then
@@ -732,6 +739,7 @@ local selectedField
 -- Collectible visuals are created by CollectiblesAnimator in workspace.Collectibles.
 -- Parts are pooled; the CollectibleID, not the part instance alone, identifies a token.
 local tokenRecords = {}
+local bubbleRecords = {}
 local tokenTarget
 local tokenGoal
 local idlePatch = {zone=nil, target=nil, scanAt=0, checkAt=0, flowers={}, grid={}, deadline=0, fallback=nil, moveAt=0, settledAt=nil}
@@ -803,11 +811,16 @@ local tokenScanLabel = infoRow(farmRight, "Detected: --", 8)
 local tokenFolders = {}
 local nextFolderScan = 0
 local fallbackCandidates = {}
+local bubbleFolders = {}
 local function discoverTokenFolders()
     table.clear(tokenFolders)
     table.clear(fallbackCandidates)
+    table.clear(bubbleFolders)
     for _, object in ipairs(workspace:GetDescendants()) do
         local name = object.Name:lower()
+        if (object:IsA("Folder") or object:IsA("Model")) and (name == "particles" or name == "bubbles") then
+            bubbleFolders[#bubbleFolders + 1] = object
+        end
         if (object:IsA("Folder") or object:IsA("Model")) and
             (name == "collectibles" or name == "tokens" or name == "collectibletokens" or name == "dupedtokens") then
             tokenFolders[#tokenFolders + 1] = object
@@ -838,6 +851,42 @@ local function ensureBox(record)
     box.LineThickness = 0.08
     box.Parent = proxy
     record.proxy, record.box = proxy, box
+end
+-- The native Bubble effect clones a Part named Bubble into Workspace.Particles.
+-- Treat pooled visuals as transient records; never invoke a pop remote.
+local function bubblePresent(record)
+    local part = record.part
+    return bubbleRecords[part] == record and part.Parent == record.parent
+        and part:IsDescendantOf(workspace) and part.Transparency < 0.98
+        and part.Size.Magnitude > 0.05
+end
+local function refreshBubbles(zone)
+    local seen = {}
+    local count = 0
+    for _, folder in ipairs(bubbleFolders) do
+        if folder:IsDescendantOf(workspace) then
+            for _, part in ipairs(folder:GetDescendants()) do
+                local name = part.Name:lower()
+                if not seen[part] and part:IsA("BasePart") and part.Anchored
+                    and not part.CanCollide and part.Transparency < 0.98
+                    and (name == "bubble" or name == "goldbubble" or name == "gold bubble") then
+                    seen[part] = true
+                    local record = bubbleRecords[part]
+                    if not record or record.parent ~= part.Parent
+                        or (record.origin - part.Position).Magnitude > 0.5 then
+                        record = {part=part, parent=part.Parent, origin=part.Position,
+                            name="Bubble", kind="bubble", retryAt=0}
+                        bubbleRecords[part] = record
+                    end
+                    if zone and inField(zone, record.origin) then count = count + 1 end
+                end
+            end
+        end
+    end
+    for part, record in pairs(bubbleRecords) do
+        if not seen[part] or not bubblePresent(record) then bubbleRecords[part] = nil end
+    end
+    return count
 end
 local function refreshTokens()
     local now = os.clock()
@@ -879,7 +928,8 @@ local function refreshTokens()
             if zone and inField(zone, record.origin) then fieldCount = fieldCount + 1 end
         end
     end
-    tokenScanLabel.Text = string.format("Detected: %d | Field: %d", total, fieldCount)
+    local bubbles = refreshBubbles(zone)
+    tokenScanLabel.Text = string.format("Tokens: %d | Field: %d | Bubbles: %d", total, fieldCount, bubbles)
 end
 local setESP = makeToggle(farmLeft, "Token ESP", 5, function(value)
     espEnabled = value
@@ -922,6 +972,13 @@ local function eligibleToken(record, zone, root)
     return liveToken(record) and inField(zone, record.origin)
         and math.abs(record.origin.Y - root.Position.Y) <= 8
 end
+local function eligibleTarget(record, zone, root)
+    if record.kind == "bubble" then
+        return bubblePresent(record) and inField(zone, record.origin)
+            and math.abs(record.origin.Y - root.Position.Y) <= 18
+    end
+    return eligibleToken(record, zone, root)
+end
 local function tokenPriority(record)
     return record.name:lower() == "token link" and 1 or 0
 end
@@ -935,6 +992,8 @@ local function clearIdlePatch()
     idlePatch.fallback = nil
     idlePatch.moveAt = 0
     idlePatch.settledAt = nil
+    idlePatch.facing = nil
+    idlePatch.pattern = nil
 end
 local function refreshIdleFlowers(zone, now)
     if idlePatch.zone == zone and now < idlePatch.scanAt then return end
@@ -943,7 +1002,9 @@ local function refreshIdleFlowers(zone, now)
     idlePatch.scanAt = now + 2
     table.clear(idlePatch.flowers)
     table.clear(idlePatch.grid)
-    local folder = workspace:FindFirstChild("Flowers") or workspace:FindFirstChild("Flowers", true)
+    local world = workspace:FindFirstChild("World")
+    local fields = world and world:FindFirstChild("Fields")
+    local folder = (fields and fields:FindFirstChild("Flowers", true)) or workspace:FindFirstChild("Flowers") or workspace:FindFirstChild("Flowers", true)
     local idObject = zone:FindFirstChild("ID", true)
     local zoneID = idObject and idObject:IsA("ValueBase") and tonumber(idObject.Value)
         or tonumber(zone:GetAttribute("ID"))
@@ -955,9 +1016,11 @@ local function refreshIdleFlowers(zone, now)
         if not part:IsA("BasePart") then return end
         local id = part.Name:match("^[Ff][Pp](%d+)%-[%d]+%-[%d]+$")
         local top = part:FindFirstChild("TopTexture")
+        local flowerLike = top and (top:IsA("Decal") or top:IsA("Texture"))
+            or (part:GetAttribute("Tier") ~= nil and part:GetAttribute("NaturalTier") ~= nil)
         if id then
             if zoneID and tonumber(id) ~= zoneID then return end
-        elseif not (top and top:IsA("Decal") and math.abs(part.Size.X - 4) < 0.25
+        elseif not (flowerLike and math.abs(part.Size.X - 4) < 0.25
             and math.abs(part.Size.Z - 4) < 0.25) then return end
         local localPos = zone.CFrame:PointToObjectSpace(part.Position)
         if math.abs(localPos.X) > half.X or math.abs(localPos.Z) > half.Z
@@ -983,21 +1046,28 @@ local function refreshIdleFlowers(zone, now)
         end)
         if ok then for _, part in ipairs(parts) do addFlower(part) end end
     end
+    if #idlePatch.flowers == 0 then
+        if (idlePatch.fullScanAt or 0) <= now then
+            idlePatch.fullScanAt = now + 10
+            -- Cache this expensive fallback between scans; retain live references
+            -- so the current flower heights continue to update independently.
+            idlePatch.fullScanParts = {}
+            for _, part in ipairs(workspace:GetDescendants()) do
+                if part:IsA("BasePart") and (part.Name:match("^[Ff][Pp]%d+%-%d+%-%d+$")
+                    or part:FindFirstChild("TopTexture")) then
+                    idlePatch.fullScanParts[#idlePatch.fullScanParts+1] = part
+                end
+            end
+        end
+        for _,part in ipairs(idlePatch.fullScanParts or {}) do
+            if part.Parent then addFlower(part) end
+        end
+    end
 end
 local function flowerFill(entry)
     if not entry or not entry.part.Parent then return 0 end
     -- The server keeps exact pollen separately; replicated height is a visual estimate.
     return entry.part.Size.Y <= 0.06 and 0 or math.clamp(entry.part.Size.Y / 2.5, 0, 1)
-end
-local function patchFill(entry)
-    local total = 0
-    -- Score a 3x3 patch rather than a single healthy flower amid depleted tiles.
-    for dx = -1, 1 do
-        for dz = -1, 1 do
-            total = total + flowerFill(idlePatch.grid[(entry.x+dx) .. ":" .. (entry.z+dz)])
-        end
-    end
-    return total / 9
 end
 local function fallbackIdle(zone, root, now)
     if idlePatch.fallback then
@@ -1031,73 +1101,284 @@ local function fallbackIdle(zone, root, now)
         idlePatch.moveAt = now + 2
     end
 end
-local function idleStep(zone, root, now)
-    refreshIdleFlowers(zone, now)
-    if #idlePatch.flowers == 0 then
-        fallbackIdle(zone, root, now)
-        return "Roaming (no flower data)"
+local idleStep
+do
+    -- Base stamp offsets from FlowerRegistry.GetFlowersInShape (four-stud tiles).
+    local masks = {
+        ["Bow Rake"] = {{-2,1}, {-1,1}, {0,1}, {1,1}, {2,1}, {-2,2}, {-1,2}, {0,2}, {1,2}, {2,2}, {-2,3}, {-1,3}, {0,3}, {1,3}, {2,3}, {-2,4}, {-1,4}, {0,4}, {1,4}, {2,4}},
+        ["Bubble Wand"] = {{-1,3}, {0,3}, {1,3}, {-2,2}, {2,2}, {-3,1}, {3,1}, {-3,0}, {3,0}, {-3,-1}, {3,-1}, {-2,-2}, {2,-2}, {-1,-3}, {0,-3}, {1,-3}},
+        ["Clippers"] = {{0,1}},
+        ["Dark Scythe"] = {{-1,4}, {0,4}, {1,4}, {2,4}, {3,4}, {-3,3}, {-2,3}, {-1,3}, {0,3}, {1,3}, {2,3}, {3,3}, {4,3}, {-5,2}, {-4,2}, {-3,2}, {-2,2}, {-1,2}, {0,2}, {1,2}, {2,2}, {3,2}, {4,2}, {-5,1}, {-4,1}, {-3,1}, {-2,1}, {-1,1}, {0,1}, {1,1}, {-5,0}, {-4,0}, {-3,0}, {2,0}, {3,0}},
+        ["Electro-Magnet"] = {{-1,1}, {0,1}, {1,1}, {-1,0}, {0,0}, {1,0}, {-1,-1}, {0,-1}, {1,-1}},
+        ["Golden Rake"] = {{-3,1}, {-1,1}, {1,1}, {3,1}, {-3,2}, {-1,2}, {1,2}, {3,2}, {-3,3}, {-1,3}, {1,3}, {3,3}, {-3,4}, {-1,4}, {1,4}, {3,4}},
+        ["Gummyballer"] = {{0,3}, {-2,2}, {-1,2}, {0,2}, {1,2}, {2,2}, {-2,1}, {-1,1}, {0,1}, {1,1}, {2,1}, {-3,0}, {-2,0}, {-1,0}, {0,0}, {1,0}, {2,0}, {3,0}, {-2,-1}, {-1,-1}, {0,-1}, {1,-1}, {2,-1}, {-2,-2}, {-1,-2}, {0,-2}, {1,-2}, {2,-2}, {0,-3}},
+        ["Honey Dipper"] = {{0,4}, {-2,3}, {-1,3}, {0,3}, {1,3}, {2,3}, {-3,2}, {-2,2}, {-1,2}, {0,2}, {1,2}, {2,2}, {3,2}, {-3,1}, {-2,1}, {-1,1}, {0,1}, {1,1}, {2,1}, {3,1}, {-4,0}, {-3,0}, {-2,0}, {-1,0}, {0,0}, {1,0}, {2,0}, {3,0}, {4,0}, {-3,-1}, {-2,-1}, {-1,-1}, {0,-1}, {1,-1}, {2,-1}, {3,-1}, {-3,-2}, {-2,-2}, {-1,-2}, {0,-2}, {1,-2}, {2,-2}, {3,-2}, {-2,-3}, {-1,-3}, {0,-3}, {1,-3}, {2,-3}, {0,-4}},
+        ["Magnet"] = {{-1,1}, {0,1}, {1,1}, {-1,0}, {0,0}, {1,0}, {-1,-1}, {0,-1}, {1,-1}},
+        ["Petal Wand"] = {{0,4}, {-1,3}, {0,3}, {1,3}, {-2,2}, {-1,2}, {0,2}, {1,2}, {2,2}, {-4,1}, {-3,1}, {0,1}, {3,1}, {4,1}, {-4,0}, {-3,0}, {-2,0}, {-1,0}, {0,0}, {1,0}, {2,0}, {3,0}, {4,0}, {-4,-1}, {-3,-1}, {0,-1}, {3,-1}, {4,-1}, {-2,-2}, {-1,-2}, {0,-2}, {1,-2}, {2,-2}, {-1,-3}, {0,-3}, {1,-3}, {0,-4}},
+        ["Porcelain Dipper"] = {{0,4}, {-2,3}, {-1,3}, {0,3}, {1,3}, {2,3}, {-3,2}, {-2,2}, {-1,2}, {0,2}, {1,2}, {2,2}, {3,2}, {-3,1}, {-2,1}, {-1,1}, {0,1}, {1,1}, {2,1}, {3,1}, {-4,0}, {-3,0}, {-2,0}, {-1,0}, {0,0}, {1,0}, {2,0}, {3,0}, {4,0}, {-3,-1}, {-2,-1}, {-1,-1}, {0,-1}, {1,-1}, {2,-1}, {3,-1}, {-3,-2}, {-2,-2}, {-1,-2}, {0,-2}, {1,-2}, {2,-2}, {3,-2}, {-2,-3}, {-1,-3}, {0,-3}, {1,-3}, {2,-3}, {0,-4}},
+        ["Pulsar"] = {{0,3}, {-2,2}, {-1,2}, {0,2}, {1,2}, {2,2}, {-2,1}, {-1,1}, {0,1}, {1,1}, {2,1}, {-3,0}, {-2,0}, {-1,0}, {0,0}, {1,0}, {2,0}, {3,0}, {-2,-1}, {-1,-1}, {0,-1}, {1,-1}, {2,-1}, {-2,-2}, {-1,-2}, {0,-2}, {1,-2}, {2,-2}, {0,-3}},
+        ["Rake"] = {{0,1}, {0,2}, {0,3}},
+        ["Scissors"] = {{0,1}},
+        ["Scooper"] = {{0,1}, {0,2}},
+        ["Scythe"] = {{0,1}, {0,2}, {0,3}, {0,4}, {0,5}, {0,6}, {0,7}},
+        ["Spark Staff"] = {{0,5}, {-3,4}, {-2,4}, {-1,4}, {0,4}, {1,4}, {2,4}, {3,4}, {-4,3}, {-3,3}, {-2,3}, {-1,3}, {0,3}, {1,3}, {2,3}, {3,3}, {4,3}, {-4,2}, {-3,2}, {-2,2}, {-1,2}, {0,2}, {1,2}, {2,2}, {3,2}, {4,2}, {-4,1}, {-3,1}, {-2,1}, {-1,1}, {0,1}, {1,1}, {2,1}, {3,1}, {4,1}, {-5,0}, {-4,0}, {-3,0}, {-2,0}, {-1,0}, {0,0}, {1,0}, {2,0}, {3,0}, {4,0}, {5,0}, {-4,-1}, {-3,-1}, {-2,-1}, {-1,-1}, {0,-1}, {1,-1}, {2,-1}, {3,-1}, {4,-1}, {-4,-2}, {-3,-2}, {-2,-2}, {-1,-2}, {0,-2}, {1,-2}, {2,-2}, {3,-2}, {4,-2}, {-4,-3}, {-3,-3}, {-2,-3}, {-1,-3}, {0,-3}, {1,-3}, {2,-3}, {3,-3}, {4,-3}, {-3,-4}, {-2,-4}, {-1,-4}, {0,-4}, {1,-4}, {2,-4}, {3,-4}, {0,-5}},
+        ["Sticker-Seeker"] = {{0,2}, {-1,1}, {0,1}, {1,1}, {-2,0}, {-1,0}, {0,0}, {1,0}, {2,0}, {-1,-1}, {0,-1}, {1,-1}, {0,-2}},
+        ["Super-Scooper"] = {{0,1}, {0,2}, {0,3}, {0,4}, {0,5}},
+        ["Tide Popper"] = {{0,4}, {0,3}, {0,2}, {-1,1}, {0,1}, {1,1}, {-1,0}, {0,0}, {1,0}, {-1,-1}, {0,-1}, {1,-1}, {-1,-2}, {0,-2}, {1,-2}, {-3,-3}, {-2,-3}, {-1,-3}, {0,-3}, {1,-3}, {2,-3}, {3,-3}},
+        ["Vacuum"] = {{0,2}, {-1,1}, {0,1}, {1,1}, {-2,0}, {-1,0}, {0,0}, {1,0}, {2,0}, {-1,-1}, {0,-1}, {1,-1}, {0,-2}},
+    }
+    local defaultStamps = {
+        ["Spark Staff"]="Spark Staff", ["Honey Hammer"]="Honey Hammer 1",
+        ["Elite Scythe"]="Line8", ["Momentum Magnet"]="Square3",
+        ClassicSword="Line6", ClassicFirebrand="Line7", ClassicDarkheart="Line7"
+    }
+    local defaultProjection = {["Sticker-Seeker"]=10, Gummyballer=8, ["Dark Scythe"]=8}
+    local directions = {Vector3.new(0,0,-1), Vector3.new(1,0,0), Vector3.new(0,0,1), Vector3.new(-1,0,0)}
+    local MIN_FILL = 0.10 -- stop before an observed tile is completely depleted
+    local statModule, collectorModule, loading, nextLoad = nil,nil,false,0
+    local rs = game:GetService("ReplicatedStorage")
+    local function loadModules(now)
+        if loading or now < nextLoad or (statModule and collectorModule) then return end
+        loading = true; nextLoad = now + 3
+        task.spawn(function()
+            local cache = rs:FindFirstChild("ClientStatCache", true)
+            local defs = rs:FindFirstChild("Collectors", true)
+            if not statModule and cache and cache:IsA("ModuleScript") then
+                local ok, result = pcall(require, cache)
+                if ok then statModule = result end
+            end
+            if not collectorModule and defs and defs:IsA("ModuleScript") then
+                local ok, result = pcall(require, defs)
+                if ok then collectorModule = result end
+            end
+            loading = false
+        end)
     end
-    idlePatch.fallback = nil
-    local target = idlePatch.target
-    if target then
-        if not target.part.Parent or not inField(zone, target.part.Position) then
-            clearIdlePatch()
-        elseif horizontalDistance(root.Position, target.part.Position) > 1.5 then
-            if now < idlePatch.deadline then
-                tokenGoal = target.part.Position
-                return "Moving to patch"
-            end
-            clearIdlePatch()
-        else
-            tokenGoal = nil
-            idlePatch.settledAt = idlePatch.settledAt or now
-            if now < idlePatch.checkAt then return "Digging patch" end
-            idlePatch.checkAt = now + 0.8
-            if flowerFill(target) > 0.20 and patchFill(target) >= 0.42 and now-idlePatch.settledAt < 8 then
-                return "Digging patch"
-            end
-            clearIdlePatch()
+    local function collectorInfo(root, now)
+        loadModules(now)
+        local stats
+        if statModule and type(statModule.Peek)=="function" then
+            local ok, result = pcall(function() return statModule:Peek() end)
+            if ok then stats = result end
         end
+        local tool = root.Parent:FindFirstChildOfClass("Tool")
+        local name = stats and stats.EquippedCollector or (tool and tool.Name)
+        if type(name) ~= "string" or name == "None" then return end
+        local def
+        if collectorModule and type(collectorModule.Get)=="function" then
+            local ok, result = pcall(collectorModule.Get, name)
+            if ok then def = result end
+        end
+        local stamp = name == "Spark Staff" and "Spark Staff" or (def and def.Stamp) or defaultStamps[name] or name
+        local projection = tonumber(def and def.LookDirProjection) or defaultProjection[name] or 0
+        local research = stats and type(stats.Melittology)=="table" and stats.Melittology.PurchasedNodes or {}
+        if type(research)~="table" then research={} end
+        local radius = (research.WideSweep and 2 or 1)*(research.CollectorOverdrive and 3 or 1)
+        return name, stamp, projection, radius, research.PowerStroke == true
     end
-    if now < idlePatch.checkAt then tokenGoal = nil; return "Checking patch" end
-    idlePatch.checkAt = now + 0.8
-    local best, bestScore = nil, -math.huge
-    local nearest, nearestDistance = nil, math.huge
-    for _, entry in ipairs(idlePatch.flowers) do
-        local part = entry.part
-        if part.Parent and inField(zone, part.Position) then
-            local distance = horizontalDistance(root.Position, part.Position)
-            if distance < nearestDistance then nearest, nearestDistance = entry, distance end
-            if flowerFill(entry) >= 0.20 and distance >= 5 then
-                local fill = patchFill(entry)
-                if fill >= 0.18 then
-                    local score = fill - math.min(distance, 120)*0.002 + math.random()*0.025
-                    if score > bestScore then best, bestScore = entry, score end
+    local function getMask(stamp)
+        if masks[stamp] then return masks[stamp] end
+        if stamp == "Point" then return {{0,0}} end
+        local kind, raw = stamp:match("^(%a+)%s*(%d+)$")
+        local n = tonumber(raw)
+        if not n or n<1 or n>30 then return end
+        local mask = {}
+        if kind == "PointOffset" then return {{0,n}} end
+        if kind == "Line" then
+            for z=1,n do mask[#mask+1]={0,z} end
+        elseif kind == "Square" then
+            local start = -math.floor((n-1)/2)
+            for x=start,start+n-1 do for z=start,start+n-1 do mask[#mask+1]={x,z} end end
+        elseif kind == "Circle" or kind == "Ring" or kind == "HoneyHammer" then
+            for x=-n,n do for z=-n,n do
+                local d=x*x+z*z
+                if d<=n*n and (kind~="Ring" or d>(n-1)^2) then mask[#mask+1]={x,z} end
+            end end
+        else return end
+        return mask
+    end
+    masks["Honey Hammer 1"] = getMask("Circle3")
+    masks["Honey Hammer 2"] = getMask("Circle4")
+    local patternCache = {}
+    local function roundedOptions(v)
+        local low = math.floor(v)
+        if math.abs(v-low-0.5)<0.02 then return {low,low+1} end
+        return {math.floor(v+0.5)}
+    end
+    local function makePattern(zone, stamp, projection, radius, powerStroke)
+        local key = stamp .. ":" .. projection .. ":" .. radius .. ":" .. tostring(powerStroke)
+        if patternCache.zone ~= zone or patternCache.key ~= key then
+            patternCache = {zone=zone,key=key}
+            local mask = getMask(stamp)
+            if not mask or #mask == 0 then return nil,key end
+            local expanded = mask
+            -- The game can widen the stamp through research and power strokes.
+            -- Use a conservative bounding footprint for those enlarged swings.
+            local kind,n = stamp:match("^(%a+)%s*(%d+)$")
+            if powerStroke and kind and n then
+                expanded = getMask(kind .. tostring(math.min(30,tonumber(n)*3))) or expanded
+            end
+            if radius>1 then
+                local maxDist=0
+                for _,o in ipairs(expanded) do maxDist=math.max(maxDist,math.sqrt(o[1]^2+o[2]^2)) end
+                local r=math.min(50,math.ceil((maxDist+0.8)*radius))
+                expanded={}
+                for x=-r,r do for z=-r,r do
+                    if x*x+z*z<=r*r then expanded[#expanded+1]={x,z} end
+                end end
+            end
+            local patterns={}
+            for i,dir in ipairs(directions) do
+                local right=Vector3.new(-dir.Z,0,dir.X)
+                local projected=zone.CFrame:VectorToObjectSpace(dir*projection)/4
+                local pxs,pzs=roundedOptions(projected.X),roundedOptions(projected.Z)
+                local offsets,seen={},{}
+                for _,o in ipairs(expanded) do
+                    local v=zone.CFrame:VectorToObjectSpace(right*o[1]+dir*o[2])
+                    for _,px in ipairs(pxs) do for _,pz in ipairs(pzs) do
+                        for _,dx in ipairs(roundedOptions(v.X)) do for _,dz in ipairs(roundedOptions(v.Z)) do
+                            local x,z=px+dx,pz+dz
+                            local k=x .. ":" .. z
+                            if not seen[k] then seen[k]=true; offsets[#offsets+1]={x,z} end
+                        end end
+                    end end
+                end
+                patterns[i]=offsets
+            end
+            patternCache.patterns=patterns
+        end
+        return patternCache.patterns,key
+    end
+    local function directionIndex(root)
+        local look=root.CFrame.LookVector
+        if math.abs(look.X)>=math.abs(look.Z) then return look.X>=0 and 2 or 4 end
+        return look.Z>=0 and 3 or 1
+    end
+    local function nearestFlower(zone,position)
+        local localPos=zone.CFrame:PointToObjectSpace(position)
+        local half=zone.Size*0.5
+        local x=math.floor((localPos.X+half.X)/4+0.001)
+        local z=math.floor((localPos.Z+half.Z)/4+0.001)
+        local nearest,dist=nil,3.1
+        for dx=-1,1 do for dz=-1,1 do
+            local entry=idlePatch.grid[(x+dx) .. ":" .. (z+dz)]
+            if entry and entry.part.Parent then
+                local d=horizontalDistance(position,entry.part.Position)
+                if d<dist then nearest,dist=entry,d end
+            end
+        end end
+        return nearest
+    end
+    local function scorePatch(zone,entry,offsets)
+        if not entry or not entry.part.Parent or not offsets or #offsets==0 then return end
+        local total,count,lowest=0,0,1
+        local half=zone.Size*0.5
+        local center=zone.CFrame:PointToObjectSpace(entry.part.Position)
+        local circle=zone:FindFirstChild("Circle")
+        local circular=(circle and circle:IsA("BoolValue") and circle.Value) or zone:GetAttribute("Circle")==true
+        for _,o in ipairs(offsets) do
+            local flower=idlePatch.grid[(entry.x+o[1]) .. ":" .. (entry.z+o[2])]
+            if flower and flower.part.Parent then
+                local fill=flowerFill(flower)
+                if fill<MIN_FILL then return end
+                total=total+fill; count=count+1; lowest=math.min(lowest,fill)
+            else
+                -- An absent tile inside the field is unknown, not healthy.
+                -- A mask clipped by the field edge can still gather its real tiles.
+                local x,z=center.X+o[1]*4,center.Z+o[2]*4
+                local outside=math.abs(x)>half.X-0.1 or math.abs(z)>half.Z-0.1
+                    or (circular and x*x+z*z>(math.min(half.X,half.Z)-0.1)^2)
+                if not outside then return end
+            end
+        end
+        if count==0 then return end
+        return (total/#offsets)*0.7 + lowest*0.3
+    end
+    -- Verify actual position and facing at every Auto Dig attempt. Do not dig
+    -- during travel or with missing data. Standalone Auto Dig is unchanged.
+    canDigFarm=function()
+        if not State.farm or State.phase~="Farming" or not selectedField then return false end
+        local zone=getField(selectedField)
+        local root=liveRoot()
+        if not zone or not root or idlePatch.zone~=zone or not inField(zone,root.Position) then return false end
+        if tokenGoal and horizontalDistance(root.Position,tokenGoal)>1.5 then return false end
+        local _,stamp,projection,radius,power=collectorInfo(root,os.clock())
+        if not stamp then return false end
+        local patterns=makePattern(zone,stamp,projection,radius,power)
+        if not patterns then return false end
+        local entry=nearestFlower(zone,root.Position)
+        return scorePatch(zone,entry,patterns[directionIndex(root)])~=nil
+    end
+    idleStep=function(zone,root,now)
+        refreshIdleFlowers(zone,now)
+        if #idlePatch.flowers==0 then
+            fallbackIdle(zone,root,now)
+            return "Roaming (no flower data; dig paused)"
+        end
+        idlePatch.fallback=nil
+        local _,stamp,projection,radius,power=collectorInfo(root,now)
+        if not stamp then tokenGoal=nil; return "Waiting for collector data" end
+        local patterns,key=makePattern(zone,stamp,projection,radius,power)
+        if not patterns then tokenGoal=nil; return "Unknown collector footprint" end
+        local target=idlePatch.target
+        if target and (idlePatch.pattern~=key or not scorePatch(zone,target,patterns[idlePatch.facing])) then
+            clearIdlePatch(); target=nil
+        end
+        if target then
+            if horizontalDistance(root.Position,target.part.Position)>1.5 then
+                if now<idlePatch.deadline then tokenGoal=target.part.Position; return "Moving to fresh patch" end
+                clearIdlePatch()
+            else
+                tokenGoal=nil
+                -- Align to the same cardinal direction used to evaluate this stamp.
+                if directionIndex(root)~=idlePatch.facing then
+                    root.CFrame=CFrame.lookAt(root.Position,root.Position+directions[idlePatch.facing])
+                end
+                return "Digging fresh patch"
+            end
+        end
+        if now<idlePatch.checkAt then tokenGoal=nil; return "Checking flowers" end
+        idlePatch.checkAt=now+0.6
+        local best,bestFace,bestScore=nil,nil,-math.huge
+        local facing=directionIndex(root)
+        local nearest=nearestFlower(zone,root.Position)
+        -- Stay at a valid current position, including after a token pickup.
+        if nearest and scorePatch(zone,nearest,patterns[facing]) then
+            best,bestFace=nearest,facing
+        else
+            for _,entry in ipairs(idlePatch.flowers) do
+                if entry.part.Parent and inField(zone,entry.part.Position) then
+                    local distance=horizontalDistance(root.Position,entry.part.Position)
+                    for i,offsets in ipairs(patterns) do
+                        local fill=scorePatch(zone,entry,offsets)
+                        if fill then
+                            local score=fill-math.min(distance,120)*0.002
+                            if score>bestScore then best,bestFace,bestScore=entry,i,score end
+                        end
+                    end
                 end
             end
         end
+        if not best then tokenGoal=nil; return "Waiting for fresh patch" end
+        idlePatch.target=best; idlePatch.facing=bestFace; idlePatch.pattern=key
+        local distance=horizontalDistance(root.Position,best.part.Position)
+        local humanoid=root.Parent:FindFirstChildOfClass("Humanoid")
+        local speed=humanoid and math.max(humanoid.WalkSpeed,4) or 16
+        idlePatch.deadline=now+math.clamp(distance/speed*2+2,3,20)
+        if distance>1.5 then tokenGoal=best.part.Position; return "Moving to fresh patch" end
+        tokenGoal=nil
+        if directionIndex(root)~=bestFace then root.CFrame=CFrame.lookAt(root.Position,root.Position+directions[bestFace]) end
+        return "Digging fresh patch"
     end
-    if nearest and nearestDistance <= 3 and flowerFill(nearest) > 0.20 and patchFill(nearest) >= 0.42
-        and not idlePatch.settledAt and not best then best = nearest end
-    if best then
-        idlePatch.target = best
-        local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
-        local speed = humanoid and math.max(humanoid.WalkSpeed, 4) or 16
-        local distance = horizontalDistance(root.Position, best.part.Position)
-        idlePatch.deadline = now + math.clamp(distance/speed*2+2, 3, 20)
-        tokenGoal = distance > 1.5 and best.part.Position or nil
-        return "Moving to patch"
-    end
-    tokenGoal = nil
-    return "Waiting for regrowth"
 end
 -- Called only from the existing farm controller; native walking/pickup,
 -- no touch simulation and no additional server calls.
 local function collectStep(zone, root)
     local now = os.clock()
+    refreshIdleFlowers(zone, now)
     if tokenTarget then
         local r = tokenTarget.record
-        if not eligibleToken(r, zone, root) then
+        if not eligibleTarget(r, zone, root) then
             resetTokenTarget()
         elseif now >= tokenTarget.deadline then
             r.retryAt = now + 3
@@ -1120,11 +1401,21 @@ local function collectStep(zone, root)
     end
     local best, bestDistance, bestPriority = nil, math.huge, -1
     for _, record in pairs(tokenRecords) do
-        if now >= record.retryAt and eligibleToken(record, zone, root) then
+        if now >= record.retryAt and eligibleTarget(record, zone, root) then
             local distance = horizontalDistance(root.Position, record.origin)
             local priority = tokenPriority(record)
             if priority > bestPriority or (priority == bestPriority and distance < bestDistance) then
                 best, bestDistance, bestPriority = record, distance, priority
+            end
+        end
+    end
+    -- Bubbles and ordinary tokens share nearest-target selection; Token Links
+    -- retain their existing higher priority. Native movement triggers the pop.
+    for _, record in pairs(bubbleRecords) do
+        if now >= record.retryAt and eligibleTarget(record, zone, root) then
+            local distance = horizontalDistance(root.Position, record.origin)
+            if bestPriority < 0 or (bestPriority == 0 and distance < bestDistance) then
+                best, bestDistance, bestPriority = record, distance, 0
             end
         end
     end
@@ -1134,7 +1425,7 @@ local function collectStep(zone, root)
         local speed = humanoid and math.max(humanoid.WalkSpeed, 4) or 16
         tokenTarget = {record=best, deadline=now + math.clamp(bestDistance / speed * 2 + 2, 3, 20)}
         tokenGoal = best.origin
-        tokenStatus.Text = "Token: " .. best.name
+        tokenStatus.Text = best.kind == "bubble" and "Target: Bubble" or ("Token: " .. best.name)
     else
         local activity = idleStep(zone, root, now)
         tokenStatus.Text = "Patch: " .. activity
@@ -1145,7 +1436,9 @@ local function cleanupTokens()
     clearIdlePatch()
     table.clear(idlePatch.flowers)
     table.clear(idlePatch.grid)
+    idlePatch.fullScanParts=nil
     for part in pairs(tokenRecords) do removeRecord(part) end
+    table.clear(bubbleRecords)
     if espFolder.Parent then espFolder:Destroy() end
 end
 
@@ -1857,4 +2150,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.3.2] Successfully loaded!")
+print("[BTH Hub v1.4.1] Successfully loaded!")
