@@ -1,4 +1,4 @@
--- BTH Hub v1.0.1
+-- BTH Hub v1.0.3
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -407,7 +407,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.0.1", 5)
+infoRow(homePanel, "BTH Hub v1.0.3", 5)
 heading(farmLeft, "FARMING", 1)
 local generation = 0
 local setDigVisual
@@ -536,3 +536,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
+print("[BTH Hub v1.0.3] Successfully loaded!")
