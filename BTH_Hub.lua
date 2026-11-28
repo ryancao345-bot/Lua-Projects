@@ -1,4 +1,4 @@
--- BTH Hub v1.5.4
+-- BTH Hub v1.5.5
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.4", 5)
+infoRow(homePanel, "BTH Hub v1.5.5", 5)
 -- Independent movement setting. Do not include it in Farming's master toggle.
 do
     local targetSpeed = 45
@@ -981,6 +981,21 @@ local function refreshBubbles(zone)
     end
     return count
 end
+-- Explicit exclusions, independent of the pickup retry state. Native item
+-- tokens may have DebugName="Item", so also check the honey icon.
+local function isHoneyToken(record)
+    local name = tostring(record.part:GetAttribute("DebugName") or record.name):lower():gsub("[^%w]", "")
+    if name == "honey" or name == "honeytoken" then return true end
+    for _, child in ipairs(record.part:GetChildren()) do
+        if child:IsA("Decal") and child.Texture:match("(%d+)%D*$") == "1472135114" then
+            return true
+        end
+    end
+    return false
+end
+local function ignoredToken(record, now)
+    return record.honey == true or now < (record.retryAt or 0)
+end
 local function refreshTokens()
     local now = os.clock()
     if now >= nextFolderScan then
@@ -1002,8 +1017,14 @@ local function refreshTokens()
                 name=tostring(part:GetAttribute("DebugName") or part.Name), retryAt=0}
             tokenRecords[part] = record
         end
+        record.name = tostring(part:GetAttribute("DebugName") or part.Name)
+        record.honey = isHoneyToken(record)
         if part.Position.Y - record.origin.Y > 0.65 then record.retired = true end
-        if espEnabled and tokenVisualPresent(record) then ensureBox(record) else removeBox(record) end
+        if espEnabled and not ignoredToken(record, now) and tokenVisualPresent(record) then
+            ensureBox(record)
+        else
+            removeBox(record)
+        end
     end
     for _, folder in ipairs(tokenFolders) do
         if folder:IsDescendantOf(workspace) then
@@ -1016,7 +1037,7 @@ local function refreshTokens()
     for part, record in pairs(tokenRecords) do
         if not tokenVisualPresent(record) then
             removeRecord(part)
-        elseif liveToken(record) then
+        elseif liveToken(record) and not ignoredToken(record, now) then
             total = total + 1
             if zone and inField(zone, record.origin) then fieldCount = fieldCount + 1 end
         end
@@ -1062,7 +1083,7 @@ local function horizontalDistance(a, b)
     return Vector3.new(d.X, 0, d.Z).Magnitude
 end
 local function eligibleToken(record, zone, root)
-    return liveToken(record) and inField(zone, record.origin)
+    return liveToken(record) and not ignoredToken(record, os.clock()) and inField(zone, record.origin)
         and math.abs(record.origin.Y - root.Position.Y) <= 8
 end
 local function eligibleTarget(record, zone, root)
@@ -1073,7 +1094,9 @@ local function eligibleTarget(record, zone, root)
     return eligibleToken(record, zone, root)
 end
 local function tokenPriority(record)
-    return record.name:lower() == "token link" and 1 or 0
+    if record.kind == "bubble" then return 0 end
+    if record.name:lower():gsub("[^%w]", "") == "tokenlink" then return 2 end
+    return 1
 end
 -- FlowerRegistry generates FP<zoneID>-<x>-<z> parts at 4-stud intervals.
 -- A full flower is 2.5 studs tall; depletion scales its height down to 0.05.
@@ -1467,15 +1490,29 @@ end
 -- Called only from the existing farm controller; native walking/pickup,
 -- no touch simulation and no additional server calls.
 -- A failed pickup must not keep the farmer orbiting long-lived mob loot.
--- Keep the visual/ESP record intact; suppress only movement targeting.
+-- Keep the record for its retry/lifetime state, but hide ignored token ESP.
 local function deferFailedPickup(record, now)
     record.failures = (record.failures or 0) + 1
     record.retryAt = record.failures >= 2 and math.huge or now + 12
+    removeBox(record)
     resetTokenTarget()
 end
 local function collectStep(zone, root)
     local now = os.clock()
     refreshIdleFlowers(zone, now)
+    -- Only a strictly higher rank may interrupt an otherwise valid pickup.
+    -- Same-rank targets keep their original arrival/progress timers.
+    if tokenTarget then
+        local currentPriority = tokenPriority(tokenTarget.record)
+        if currentPriority < 2 then
+            for _, record in pairs(tokenRecords) do
+                if tokenPriority(record) > currentPriority and eligibleTarget(record, zone, root) then
+                    resetTokenTarget()
+                    break
+                end
+            end
+        end
+    end
     if tokenTarget then
         local r = tokenTarget.record
         if not eligibleTarget(r, zone, root) then
@@ -1522,13 +1559,13 @@ local function collectStep(zone, root)
             end
         end
     end
-    -- Bubbles and ordinary tokens share nearest-target selection; Token Links
-    -- retain their existing higher priority. Native movement triggers the pop.
+    -- Bubbles are strictly below every eligible ordinary token.
     for _, record in pairs(bubbleRecords) do
         if now >= record.retryAt and eligibleTarget(record, zone, root) then
             local distance = horizontalDistance(root.Position, record.origin)
-            if bestPriority < 0 or (bestPriority == 0 and distance < bestDistance) then
-                best, bestDistance, bestPriority = record, distance, 0
+            local priority = tokenPriority(record)
+            if priority > bestPriority or (priority == bestPriority and distance < bestDistance) then
+                best, bestDistance, bestPriority = record, distance, priority
             end
         end
     end
@@ -2637,4 +2674,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.4] Successfully loaded!")
+print("[BTH Hub v1.5.5] Successfully loaded!")
