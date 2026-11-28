@@ -1,8 +1,10 @@
--- BTH Hub v1.1.1
+-- BTH Hub v1.1.2
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local ContextActionService = game:GetService("ContextActionService")
+local RunService = game:GetService("RunService")
 local CFG = {WindowWidth=620, WindowHeight=365}
 local State = {status="Ready", dig=false, farm=false, phase="Idle"}
 local connections = {}
@@ -438,23 +440,23 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.1.1", 5)
+infoRow(homePanel, "BTH Hub v1.1.2", 5)
 heading(farmLeft, "FARMING", 1)
 local setDigVisual
+local digError
 setDigVisual = makeToggle(farmLeft, "Auto Dig", 2, function(value)
     State.dig = value
+    digError = nil
     if not State.farm then
         modeLabel.Text = value and "Mode: Auto Dig" or "Mode: Idle"
         setStatus(value and "Auto Dig active" or "Ready")
     end
 end)
--- One collection worker, using the original Auto Dig request for both modes.
--- Auto Farm owns its collection phase; manual dig is paused at the hive.
-local digError
+-- Auto Dig is independently enabled. During Auto Farm, pause it outside the field phase.
 local digPayload = buffer.fromstring("BSRP\001\000\000")
 task.spawn(function()
     while gui.Parent do
-        if (State.farm and State.phase == "Farming") or (State.dig and not State.farm) then
+        if State.dig and (not State.farm or State.phase == "Farming") then
             local ok, err = pcall(function() remote:FireServer(digPayload) end)
             if not ok then
                 digError = tostring(err)
@@ -699,9 +701,46 @@ local function farmStatus(phase, message)
     modeLabel.Text = "Mode: " .. phase
     setStatus(message)
 end
+-- Block manual movement, not scripted position changes. Do not anchor the
+-- character or change WalkSpeed/JumpPower, so game buffs remain intact.
+local movementAction = "BTHHubFarmMovement"
+local movementStep = "BTHHubFarmMovementStep"
+local movementLocked = false
+local function unlockMovement()
+    if not movementLocked then return end
+    movementLocked = false
+    ContextActionService:UnbindAction(movementAction)
+    RunService:UnbindFromRenderStep(movementStep)
+end
+local function lockMovement()
+    if movementLocked then return end
+    movementLocked = true
+    local ok, err = pcall(function()
+        ContextActionService:BindActionAtPriority(movementAction, function()
+            return Enum.ContextActionResult.Sink
+        end, false, Enum.ContextActionPriority.High.Value + 100,
+            Enum.PlayerActions.CharacterForward, Enum.PlayerActions.CharacterBackward,
+            Enum.PlayerActions.CharacterLeft, Enum.PlayerActions.CharacterRight,
+            Enum.PlayerActions.CharacterJump)
+        RunService:BindToRenderStep(movementStep, Enum.RenderPriority.Input.Value + 1, function()
+            if not State.farm or not gui.Parent then return end
+            local character = Player.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if humanoid then
+                humanoid:Move(Vector3.zero, false)
+                humanoid.Jump = false
+            end
+        end)
+    end)
+    if not ok then
+        unlockMovement()
+        error(err)
+    end
+end
 local function finishFarm(ticket, message)
     if farmGeneration ~= ticket or not gui.Parent then return end
     State.farm = false
+    unlockMovement()
     State.phase = "Idle"
     setFarmVisual(false)
     phaseLabel.Text = "Phase: Idle"
@@ -825,6 +864,12 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
     end
     setOpen(false)
     State.farm = true
+    local locked, lockError = pcall(lockMovement)
+    if not locked then
+        finishFarm(ticket, "Movement lock error")
+        warn("[BTH] Movement lock:", lockError)
+        return
+    end
     digError = nil
     farmCycles = 0
     cycleLabel.Text = "Cycles: 0"
@@ -848,12 +893,16 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
                 local current, capacity = readPollen()
                 if not root then error("Character unavailable; restart after respawn") end
                 if not zone then error("Selected field not visible") end
-                if current == nil then
+                if not State.dig then
+                    statsMissingAt = nil
+                    farmStatus("Waiting", "Enable Auto Dig to start farming")
+                    task.wait(0.15)
+                elseif current == nil then
                     farmStatus("Waiting", "Waiting for backpack stats")
                     statsMissingAt = statsMissingAt or os.clock()
                     if os.clock() - statsMissingAt > 12 then error("Backpack stats unavailable") end
                     task.wait(0.25)
-                elseif current >= capacity or conversionActive() then
+                elseif current >= capacity then
                     statsMissingAt = nil
                     farmStatus("Returning", "Backpack full - returning to hive")
                     local destination, reason = getHiveDestination()
@@ -881,7 +930,10 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
                         end
                         if pollen ~= nil then previous = pollen end
                         if conversionActive() then startedConversion = true end
-                        if pollen ~= nil and pollen <= 0 and not conversionActive() then break end
+                        -- The game can keep making honey from the hive balloon after
+                        -- the backpack is empty. Return immediately; walking out of the
+                        -- hive area lets the server end conversion normally.
+                        if pollen ~= nil and pollen <= 0 then break end
                         if not startedConversion and os.clock()-lastProgress > 15 then
                             error("Honey making did not start")
                         end
@@ -895,6 +947,11 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
                     if not zone then error("Selected field not visible") end
                     farmStatus("Returning", "Returning to " .. name)
                     if not move(fieldDestination(zone), "Field return") then return end
+                    if State.dig then
+                        farmStatus("Farming", "Farming " .. name)
+                    else
+                        farmStatus("Waiting", "Enable Auto Dig to start farming")
+                    end
                 else
                     statsMissingAt = nil
                     if not inField(zone, root.Position) then
@@ -1063,9 +1120,10 @@ gui.Destroying:Connect(function()
     State.dig = false
     State.farm = false
     farmGeneration += 1
+    unlockMovement()
     for _, c in ipairs(optionConnections) do c:Disconnect() end
     if animationTween then animationTween:Cancel() end
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.1.1] Successfully loaded!")
+print("[BTH Hub v1.1.2] Successfully loaded!")
