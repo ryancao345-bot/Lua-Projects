@@ -1,4 +1,4 @@
--- BTH Hub v1.5.8
+-- BTH Hub v1.5.10
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,10 +450,10 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.8", 5)
+infoRow(homePanel, "BTH Hub v1.5.10", 5)
 -- Independent movement setting. Do not include it in Farming's master toggle.
 do
-    local targetSpeed = 70
+    local targetSpeed = 60
     local enabled = false
     local trackedHumanoid, normalSpeed, appliedSpeed
     heading(movementPanel, "MOVEMENT", 1)
@@ -987,23 +987,39 @@ end
 -- Honey Gift, Honey Gift+ and Honey Gift++ produce Honey item tokens.
 local function isExcludedToken(record)
     local part = record.part
-    local name = tostring(part:GetAttribute("DebugName") or record.name):lower():gsub("[^%w]", "")
-    local source = tostring(part:GetAttribute("DebugSource") or ""):lower():gsub("[^%w]", "")
-    if name == "honey" or name == "honeytoken" or name == "honeygift" or source == "honeygift"
-        or name == "haste" or name == "hastetoken" or source == "haste" then
-        return true
+    local function normalized(value)
+        return tostring(value or ""):lower():gsub("[^%w]", "")
     end
-    -- Haste and Haste+ share an icon with some unrelated buffs. Use that
-    -- icon only as a fallback when no specific token name is available.
-    local unknownName = name == "" or name == "unknown" or name == "item" or name == "token"
-        or name == "collectible" or name:match("^collectible%d+") ~= nil
-        or part:GetAttribute("DebugName") == nil
+    local function excludedName(value)
+        return value == "honey" or value == "honeytoken" or value == "honeygift"
+            or value == "haste" or value == "hastetoken" or value == "hastebuff"
+            or value == "hasteability" or value == "buffhaste" or value == "abilityhaste"
+            or value == "tokenhaste" or value == "beeabilityhaste" or value == "hastetokenability"
+    end
+    local function namedSharedBuff(value)
+        return value == "proxybonus" or value == "splintertrap" or value == "rage"
+            or value == "pollenboost" or value == "coconuthastesurge"
+            or value == "tokenlink"
+    end
+    local identifiedOtherBuff = false
+    local function checkName(value)
+        local name = normalized(value)
+        if namedSharedBuff(name) then identifiedOtherBuff = true end
+        return excludedName(name)
+    end
+    if checkName(record.name) or checkName(part.Name) then return true end
+    for _, key in ipairs({"DebugName", "DebugSource", "DebugType", "AbilityName", "Buff", "TokenType", "TokenName", "Type"}) do
+        if checkName(part:GetAttribute(key)) then return true end
+    end
+    -- Some live builds omit the buff name or use generic names such as Buff.
+    -- Fall back to the exported Haste icon and alternate Haste UI icon.
+    -- The older icon is shared: retain explicitly identified non-Haste buffs.
     for _, child in ipairs(part:GetChildren()) do
         if child:IsA("Decal") then
-            local icon = child.Texture:match("(%d+)%D*$")
-            if icon == "1472135114" or (unknownName and icon == "65867881") then
-                return true
-            end
+            local texture = child.Texture
+            local icon = texture:match("[?&]id=(%d+)") or texture:match("(%d+)%D*$")
+            if icon == "1472135114" or icon == "2594635926" then return true end
+            if icon == "65867881" and not identifiedOtherBuff then return true end
         end
     end
     return false
@@ -2689,4 +2705,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.8] Successfully loaded!")
+print("[BTH Hub v1.5.10] Successfully loaded!")
