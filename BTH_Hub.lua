@@ -1,4 +1,4 @@
--- BTH Hub v1.4.2
+-- BTH Hub v1.4.3
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,13 +450,13 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.4.2", 5)
-heading(farmLeft, "FARMING", 1)
+infoRow(homePanel, "BTH Hub v1.4.3", 5)
+heading(farmLeft, "FARMING", 2)
 local setDigVisual, requestDig
 local digError
 -- The farm-specific check is assigned after the field and flower helpers load.
 local canDigFarm = function() return false end
-setDigVisual, requestDig = makeToggle(farmLeft, "Auto Dig", 2, function(value)
+setDigVisual, requestDig = makeToggle(farmLeft, "Auto Dig", 3, function(value)
     State.dig = value
     digError = nil
     if not State.farm then
@@ -941,7 +941,7 @@ local function refreshTokens()
     local bubbles = refreshBubbles(zone)
     tokenScanLabel.Text = string.format("Tokens: %d | Field: %d | Bubbles: %d", total, fieldCount, bubbles)
 end
-local setESP, requestESP = makeToggle(farmLeft, "Token ESP", 5, function(value)
+local setESP, requestESP = makeToggle(farmLeft, "Token ESP", 6, function(value)
     espEnabled = value
     if not value then
         for _, record in pairs(tokenRecords) do removeBox(record) end
@@ -1521,7 +1521,7 @@ end
 -- BSSA-style scrolling dropdown, rebuilt when opened so streamed/live zones
 -- are reflected. A selection is locked while a cycle is running.
 local wrapper = create("Frame", {
-    Size = UDim2.new(1, 0, 0, 35), LayoutOrder = 3,
+    Size = UDim2.new(1, 0, 0, 35), LayoutOrder = 4,
     BackgroundColor3 = THEME.Control, ClipsDescendants = true, Parent = farmLeft
 }, 4)
 local selector = create("TextButton", {
@@ -1619,7 +1619,7 @@ local function requestConversion(active)
     return ok, ok and nil or tostring(err)
 end
 
-setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 4, function(value)
+setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value)
     farmGeneration += 1
     resetTokenTarget()
     clearIdlePatch()
@@ -1842,20 +1842,27 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 4, function(value
     end)
 end)
 
--- Global master control: derived from actual feature state, never a fourth
+-- Farming master control: derived from actual feature state, never a fourth
 -- independent toggle. Partial state counts as OFF without disabling the others.
 local masterButton = create("TextButton", {
-    Size = UDim2.fromOffset(132, 27),
-    Position = UDim2.new(1, -225, 0.5, -13),
-    BackgroundColor3 = THEME.Control,
+    Size = UDim2.new(1, 0, 0, 38),
+    LayoutOrder = 0,
+    BackgroundColor3 = THEME.AccentDim,
     AutoButtonColor = false,
     Text = "Enable All: OFF",
-    TextSize = 12,
+    TextSize = 13,
     Font = FONT_BOLD,
-    TextColor3 = THEME.Muted,
-    Parent = header
+    TextColor3 = THEME.Accent,
+    Parent = farmLeft
 }, 5)
-addStroke(masterButton)
+local masterStroke = addStroke(masterButton)
+create("Frame", {
+    Size = UDim2.new(1, 0, 0, 1),
+    LayoutOrder = 1,
+    BackgroundColor3 = THEME.Border,
+    BorderSizePixel = 0,
+    Parent = farmLeft
+})
 local function allEnabled()
     return State.dig and State.farm and espEnabled
 end
@@ -1863,8 +1870,9 @@ refreshMaster = function()
     if not masterButton.Parent then return end
     local enabled = allEnabled()
     masterButton.Text = enabled and "Enable All: ON" or "Enable All: OFF"
-    masterButton.BackgroundColor3 = enabled and THEME.AccentDim or THEME.Control
-    masterButton.TextColor3 = enabled and THEME.Green or THEME.Muted
+    masterButton.BackgroundColor3 = THEME.AccentDim
+    masterButton.TextColor3 = enabled and THEME.Green or THEME.Accent
+    masterStroke.Color = enabled and THEME.Green or THEME.Accent
 end
 connect(masterButton.MouseButton1Click, function()
     if allEnabled() then
@@ -2210,4 +2218,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.4.2] Successfully loaded!")
+print("[BTH Hub v1.4.3] Successfully loaded!")
