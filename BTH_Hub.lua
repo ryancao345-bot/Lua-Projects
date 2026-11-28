@@ -1,4 +1,4 @@
--- BTH Hub v1.5.7
+-- BTH Hub v1.5.8
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,10 +450,10 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.7", 5)
+infoRow(homePanel, "BTH Hub v1.5.8", 5)
 -- Independent movement setting. Do not include it in Farming's master toggle.
 do
-    local targetSpeed = 45
+    local targetSpeed = 70
     local enabled = false
     local trackedHumanoid, normalSpeed, appliedSpeed
     heading(movementPanel, "MOVEMENT", 1)
@@ -983,20 +983,33 @@ local function refreshBubbles(zone)
     end
     return count
 end
--- Explicit exclusions, independent of the pickup retry state. Native item
--- tokens may have DebugName="Item", so also check the honey icon.
-local function isHoneyToken(record)
-    local name = tostring(record.part:GetAttribute("DebugName") or record.name):lower():gsub("[^%w]", "")
-    if name == "honey" or name == "honeytoken" then return true end
-    for _, child in ipairs(record.part:GetChildren()) do
-        if child:IsA("Decal") and child.Texture:match("(%d+)%D*$") == "1472135114" then
-            return true
+-- Explicit exclusions shared by movement targeting and ESP.
+-- Honey Gift, Honey Gift+ and Honey Gift++ produce Honey item tokens.
+local function isExcludedToken(record)
+    local part = record.part
+    local name = tostring(part:GetAttribute("DebugName") or record.name):lower():gsub("[^%w]", "")
+    local source = tostring(part:GetAttribute("DebugSource") or ""):lower():gsub("[^%w]", "")
+    if name == "honey" or name == "honeytoken" or name == "honeygift" or source == "honeygift"
+        or name == "haste" or name == "hastetoken" or source == "haste" then
+        return true
+    end
+    -- Haste and Haste+ share an icon with some unrelated buffs. Use that
+    -- icon only as a fallback when no specific token name is available.
+    local unknownName = name == "" or name == "unknown" or name == "item" or name == "token"
+        or name == "collectible" or name:match("^collectible%d+") ~= nil
+        or part:GetAttribute("DebugName") == nil
+    for _, child in ipairs(part:GetChildren()) do
+        if child:IsA("Decal") then
+            local icon = child.Texture:match("(%d+)%D*$")
+            if icon == "1472135114" or (unknownName and icon == "65867881") then
+                return true
+            end
         end
     end
     return false
 end
 local function ignoredToken(record, now)
-    return record.honey == true or now < (record.retryAt or 0)
+    return record.excluded == true or now < (record.retryAt or 0)
 end
 local function refreshTokens()
     local now = os.clock()
@@ -1020,7 +1033,7 @@ local function refreshTokens()
             tokenRecords[part] = record
         end
         record.name = tostring(part:GetAttribute("DebugName") or part.Name)
-        record.honey = isHoneyToken(record)
+        record.excluded = isExcludedToken(record)
         if part.Position.Y - record.origin.Y > 0.65 then record.retired = true end
         if espEnabled and not ignoredToken(record, now) and tokenVisualPresent(record) then
             ensureBox(record)
@@ -2676,4 +2689,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.7] Successfully loaded!")
+print("[BTH Hub v1.5.8] Successfully loaded!")
