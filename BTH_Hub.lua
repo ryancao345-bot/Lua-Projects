@@ -1,4 +1,4 @@
--- BTH Hub v1.5.3
+-- BTH Hub v1.5.4
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -443,14 +443,97 @@ end
 local homePage = addTab("Home", 1)
 local farmPage = addTab("Farming", 2)
 local tpPage = addTab("Teleports", 3)
-local homePanel = makePanel(homePage)
+local homePanel, movementPanel = makeColumns(homePage)
 local farmLeft, farmRight = makeColumns(farmPage)
 local tpLeft, tpRight = makeColumns(tpPage)
 heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.3", 5)
+infoRow(homePanel, "BTH Hub v1.5.4", 5)
+-- Independent movement setting. Do not include it in Farming's master toggle.
+do
+    local targetSpeed = 45
+    local enabled = false
+    local trackedHumanoid, normalSpeed, appliedSpeed
+    heading(movementPanel, "MOVEMENT", 1)
+    local function releaseSpeed()
+        local h, previous, applied = trackedHumanoid, normalSpeed, appliedSpeed
+        trackedHumanoid, normalSpeed, appliedSpeed = nil, nil, nil
+        -- Do not overwrite a fresh game update, a death, or a movement lock.
+        if h and h.Parent and h.Health > 0 and applied and previous
+            and math.abs(h.WalkSpeed - applied) < 0.001 then
+            h.WalkSpeed = previous
+        end
+    end
+    local function updateSpeed()
+        if not enabled or not gui.Parent then return end
+        local character = Player.Character
+        local h = character and character:FindFirstChildOfClass("Humanoid")
+        if h ~= trackedHumanoid then
+            releaseSpeed()
+            trackedHumanoid = h
+            normalSpeed = h and h.WalkSpeed or nil
+        end
+        if not h or not h.Parent or h.Health <= 0 then return end
+        local current = h.WalkSpeed
+        -- Only treat changes that were not our own last write as game speed.
+        if not appliedSpeed or math.abs(current - appliedSpeed) > 0.001 then
+            normalSpeed = current
+            appliedSpeed = nil
+        end
+        -- Respect zero-speed locks and seated states rather than fighting them.
+        if current <= 0 or h.Sit then return end
+        if math.abs(current - targetSpeed) > 0.001 then
+            appliedSpeed = targetSpeed
+            h.WalkSpeed = targetSpeed
+        end
+    end
+    makeToggle(movementPanel, "Speed Boost", 2, function(value)
+        enabled = value
+        if enabled then updateSpeed() else releaseSpeed() end
+    end)
+    local row = create("Frame", {
+        Size = UDim2.new(1, 0, 0, 36), LayoutOrder = 3,
+        BackgroundColor3 = THEME.Control, BorderSizePixel = 0, Parent = movementPanel
+    }, 4)
+    create("TextLabel", {
+        Size = UDim2.new(1, -84, 1, 0), Position = UDim2.fromOffset(9, 0),
+        BackgroundTransparency = 1, Text = "Walk Speed", TextSize = 12,
+        Font = FONT, TextColor3 = THEME.Text, TextXAlignment = Enum.TextXAlignment.Left,
+        Parent = row
+    })
+    local input = create("TextBox", {
+        Size = UDim2.fromOffset(62, 24), Position = UDim2.new(1, -70, 0.5, -12),
+        BackgroundColor3 = THEME.Background, BorderSizePixel = 0,
+        Text = tostring(targetSpeed), TextSize = 12, Font = FONT,
+        TextColor3 = THEME.Text, ClearTextOnFocus = false, Parent = row
+    }, 4)
+    local border = addStroke(input)
+    border.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    connect(input.Focused, function() border.Color = THEME.Accent end)
+    connect(input.FocusLost, function()
+        local number = tonumber(input.Text)
+        if number and number == number and number > -math.huge and number < math.huge then
+            targetSpeed = math.clamp(math.floor(number + 0.5), 1, 100)
+        end
+        input.Text = tostring(targetSpeed)
+        border.Color = THEME.Border
+        updateSpeed()
+    end)
+    create("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 32), LayoutOrder = 4,
+        BackgroundTransparency = 1, Text = "Enter 1–100. Game may limit speed.",
+        TextSize = 10, Font = FONT, TextColor3 = THEME.Muted,
+        TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, Parent = movementPanel
+    })
+    connect(RunService.Heartbeat, updateSpeed)
+    connect(gui.Destroying, function()
+        enabled = false
+        releaseSpeed()
+    end)
+end
 heading(farmLeft, "FARMING", 2)
 local setDigVisual, requestDig
 local digError
@@ -2554,4 +2637,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.3] Successfully loaded!")
+print("[BTH Hub v1.5.4] Successfully loaded!")
