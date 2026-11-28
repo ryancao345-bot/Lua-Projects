@@ -1,4 +1,4 @@
--- BTH Hub v1.1.2
+-- BTH Hub v1.1.4
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -440,7 +440,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.1.2", 5)
+infoRow(homePanel, "BTH Hub v1.1.4", 5)
 heading(farmLeft, "FARMING", 1)
 local setDigVisual
 local digError
@@ -589,9 +589,16 @@ local function cleanNumber(raw)
 end
 
 local function readPollen()
-    -- MeterHUDInit uses these exact replicated values and renders the same
-    -- information in ScreenGui.MeterHUD.PollenMeter.Bar.TextLabel.
-    -- Read the displayed counter first when it is available (no module require).
+    -- The hive conversion meter updater writes the plain CoreStats values.
+    -- Prefer that live pair over the exact mirrors or formatted HUD text.
+    local stats = Player:FindFirstChild("CoreStats")
+    local function stat(name)
+        local obj = stats and stats:FindFirstChild(name)
+        return obj and obj:IsA("ValueBase") and cleanNumber(obj.Value) or nil
+    end
+    local p, c = stat("Pollen"), stat("Capacity")
+    if p ~= nil and c and c > 0 then return p, c, "CoreStats (live)" end
+
     local playerGui = Player:FindFirstChildOfClass("PlayerGui")
     local screen = playerGui and playerGui:FindFirstChild("ScreenGui")
     local hud = screen and screen:FindFirstChild("MeterHUD")
@@ -600,18 +607,16 @@ local function readPollen()
     local text = bar and bar:FindFirstChild("TextLabel")
     if text and text:IsA("TextLabel") then
         local left, right = text.Text:match("^%s*([%d,%.%s]+)%s*/%s*([%d,%.%s]+)%s*$")
-        local p, c = cleanNumber(left), cleanNumber(right)
-        if p and c and c > 0 then return p, c, "HUD" end
+        local hp, hc = cleanNumber(left), cleanNumber(right)
+        if hp ~= nil and hc and hc > 0 then return hp, hc, "HUD" end
     end
-    local stats = Player:FindFirstChild("CoreStats")
-    local function stat(name)
-        local exact = stats and stats:FindFirstChild(name .. "Exact")
-        local plain = stats and stats:FindFirstChild(name)
-        return (exact and exact:IsA("ValueBase") and cleanNumber(exact.Value))
-            or (plain and plain:IsA("ValueBase") and cleanNumber(plain.Value))
+    -- Exact mirrors may be stale during hive conversion. Never let a stale
+    -- value keep the conversion loop running when the plain value is zero.
+    if State.phase == "Converting" then
+        return nil, nil, "Waiting for live stats"
     end
-    local p, c = stat("Pollen"), stat("Capacity")
-    if p and c and c > 0 then return p, c, "CoreStats" end
+    local ep, ec = stat("PollenExact"), stat("CapacityExact")
+    if ep ~= nil and ec and ec > 0 then return ep, ec, "CoreStats (exact)" end
     return nil, nil, "Unavailable"
 end
 
@@ -886,6 +891,12 @@ setFarmVisual = makeToggle(farmLeft, "Auto Farm", 4, function(value)
     end
     task.spawn(function()
         local ok, failure = pcall(function()
+            -- Recenter once on every enable, even if already inside the field.
+            if not active() then return end
+            local initialZone = getField(name)
+            if not initialZone then error("Selected field not visible") end
+            farmStatus("Returning", "Going to " .. name)
+            if not move(fieldDestination(initialZone), "Field travel") then return end
             local statsMissingAt
             while active() do
                 local root = liveRoot()
@@ -977,7 +988,7 @@ task.spawn(function()
     while gui.Parent do
         local current, capacity, source = readPollen()
         if current ~= nil then
-            pollenLabel.Text = string.format("Backpack: %.1f%%", math.clamp(current / capacity * 100, 0, 100))
+            pollenLabel.Text = string.format("Backpack: %.0f / %.0f", current, capacity)
         else
             pollenLabel.Text = "Backpack: --"
         end
@@ -1126,4 +1137,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.1.2] Successfully loaded!")
+print("[BTH Hub v1.1.4] Successfully loaded!")
