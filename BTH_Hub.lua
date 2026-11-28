@@ -1,4 +1,4 @@
--- BTH Hub v1.5.1
+-- BTH Hub v1.5.2
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.1", 5)
+infoRow(homePanel, "BTH Hub v1.5.2", 5)
 heading(farmLeft, "FARMING", 2)
 local setDigVisual, requestDig
 local digError
@@ -2153,7 +2153,7 @@ do
     local historyNote = infoRow(right, "Current session only", 2)
     historyNote.TextColor3 = THEME.Muted
     local seen, history, activeRows, historyRows = {}, {}, {}, {}
-    local folder, folderReady = nil, false
+    local candidates, initialScan = {}, true
     local rarityColors = {
         Common = THEME.Text, Rare = Color3.fromRGB(176, 205, 238),
         Epic = Color3.fromRGB(255, 210, 105), Legendary = Color3.fromRGB(112, 225, 255),
@@ -2178,22 +2178,103 @@ do
         end
         return string.format("%.0f", n)
     end
+    local function titleParts(text)
+        local name, level = text:match("^(.-)%s*%([Ll][Vv][Ll]%s*(%d+)%)")
+        if not name then return nil end
+        name = name:lower()
+        if not name:find("puffshroom", 1, true) then return nil end
+        for _, rarity in ipairs({"Mythic", "Legendary", "Epic", "Rare", "Common"}) do
+            if name:find(rarity:lower(), 1, true) then return tonumber(level), rarity end
+        end
+        return tonumber(level), "Common"
+    end
+    local function modelCandidate(model)
+        if not model:IsA("Model") then return false end
+        local name = model.Name:lower()
+        return model:GetAttribute("PuffshroomId") ~= nil
+            or name:find("puffballmushroom", 1, true) ~= nil
+            or name:find("puffshroom", 1, true) ~= nil
+            or (model:FindFirstChild("Puffball Top") ~= nil and model:FindFirstChild("Puffball Stem") ~= nil)
+    end
+    local function discover(object)
+        if object:IsA("Model") then
+            if modelCandidate(object) then candidates[object] = true end
+        elseif object.Name == "Puffball Top" or object.Name == "Puffball Stem" then
+            local model = object.Parent
+            if model and model:IsA("Model") then candidates[model] = true end
+        elseif object:IsA("TextLabel") and titleParts(object.Text) then
+            local model = object:FindFirstAncestorOfClass("Model")
+            if model then candidates[model] = true end
+        end
+    end
+    local function parseAmount(text)
+        if type(text) ~= "string" then return nil end
+        local number, suffix = text:gsub(",", ""):match("([%d%.]+)%s*([%a]*)")
+        local n = tonumber(number)
+        if not n then return nil end
+        local multipliers = {k=1e3,m=1e6,b=1e9,t=1e12,qa=1e15,qi=1e18}
+        if suffix == "" then return n end
+        return multipliers[suffix:lower()] and n*multipliers[suffix:lower()] or nil
+    end
     local function readModel(model)
-        if not model:IsA("Model") then return nil end
-        local zone, level, rarity = model:GetAttribute("Zone"), model:GetAttribute("Level"), model:GetAttribute("Rarity")
-        local gen = model:GetAttribute("Generation")
-        if type(zone) ~= "string" or type(level) ~= "number" or type(rarity) ~= "string" then return nil end
+        if not model:IsA("Model") or not model:IsDescendantOf(workspace) then return nil end
+        local zone, level, rarity = model:GetAttribute("Zone"), tonumber(model:GetAttribute("Level")), model:GetAttribute("Rarity")
+        local gen = tonumber(model:GetAttribute("Generation"))
         local pollen, maxPollen = model:FindFirstChild("Pollen"), model:FindFirstChild("MaxPollen")
         local p = pollen and pollen:IsA("NumberValue") and pollen.Value or nil
         local m = maxPollen and maxPollen:IsA("NumberValue") and maxPollen.Value or nil
         local g = childPath(model, "Puffball Top", "Attachment", "Gui")
+        local title = childPath(g, "NameRow", "TextLabel")
         local timer = childPath(g, "BarRow1", "Bar", "NumberLabel")
+        local progress = childPath(g, "BarRow", "Bar", "NumberLabel")
+        -- Fallback to the visible labels if the live game moved its GUI or removed attributes.
+        if not title or not timer or not progress then
+            for _, label in ipairs(model:GetDescendants()) do
+                if label:IsA("TextLabel") then
+                    local t = label.Text
+                    if not title and titleParts(t) then title = label end
+                    if not timer and (t:match("%d+%s*m") or t:match("%d+%s*s")) and not t:find("/",1,true) then timer = label end
+                    if not progress and t:match("%d[^/]*/%s*%d") then progress = label end
+                end
+            end
+        end
+        if title and title:IsA("TextLabel") then
+            local labelLevel, labelRarity = titleParts(title.Text)
+            level, rarity = level or labelLevel, rarity or labelRarity
+        end
+        if not level or level < 1 then return nil end
+        if type(rarity) ~= "string" then
+            local name = model.Name:lower()
+            for key in pairs(rarityColors) do
+                if name:find(key:lower(),1,true) then rarity = key; break end
+            end
+        end
+        if type(rarity) ~= "string" then rarity = "Unknown" end
+        if type(zone) ~= "string" or zone == "" then
+            local stem = model:FindFirstChild("Puffball Stem")
+            local pos = stem and stem:IsA("BasePart") and stem.Position or model:GetPivot().Position
+            local zones = fieldFolder()
+            if zones then
+                for _, field in ipairs(zones:GetChildren()) do
+                    if field:IsA("BasePart") and inField(field, pos) then zone = field.Name; break end
+                end
+            end
+        end
+        if type(zone) ~= "string" or zone == "" then zone = "Unknown field" end
+        if progress and progress:IsA("TextLabel") and (p == nil or m == nil or m <= 0) then
+            local first, second = progress.Text:match("^(.-)/(.-)$")
+            if first and second then p, m = parseAmount(first), parseAmount(second) end
+        end
         local seconds
         if timer and timer:IsA("TextLabel") then
             local mins, secs = timer.Text:match("(%d+)%s*m"), timer.Text:match("(%d+)%s*s")
             if mins or secs then seconds = (tonumber(mins) or 0)*60 + (tonumber(secs) or 0) end
+            if not seconds then
+                mins, secs = timer.Text:match("(%d+):(%d%d)")
+                if mins and secs then seconds = tonumber(mins)*60+tonumber(secs) end
+            end
         end
-        return {model=model, zone=zone, level=level, rarity=rarity, gen=type(gen)=="number" and gen or nil, p=p, m=m, seconds=seconds}
+        return {model=model, zone=zone, level=math.floor(level), rarity=rarity, gen=gen, p=p, m=m, seconds=seconds}
     end
     local function row(parent, order, height)
         local frame = create("Frame", {Size=UDim2.new(1,0,0,height), LayoutOrder=order, BackgroundColor3=THEME.Control, BorderSizePixel=0, Parent=parent}, 4)
@@ -2230,57 +2311,54 @@ do
         for i=#history+1,#historyRows do historyRows[i].frame:Destroy(); historyRows[i]=nil end
         historyNote.Text=#history==0 and "No spawns observed yet" or "Newest first | up to 30 spawns"
     end
-    local function findFolder()
-        local happenings=workspace:FindFirstChild("Happenings")
-        local f=happenings and happenings:FindFirstChild("Puffshrooms")
-        if f then return f end
-        local world=workspace:FindFirstChild("World")
-        happenings=world and world:FindFirstChild("Happenings")
-        return happenings and happenings:FindFirstChild("Puffshrooms") or nil
-    end
     local function update()
         local now=math.floor(workspace:GetServerTimeNow())
         local withinHour=now%3600
         local untilSpawn=(withinHour<900 and 900 or (withinHour<2700 and 2700 or 4500))-withinHour
-        -- Server checks every five seconds; displayed time is the scheduled minute.
         countdown.Text=clockText(untilSpawn).."  |  :15 / :45"
-        local nextFolder=findFolder()
-        if folder~=nextFolder then folder=nextFolder; folderReady=false; seen={} end
-        if not folder then
-            spawnStatus.Text="Puffshroom folder not found"
-            spawnStatus.TextColor3=THEME.Muted
-            updateActive({})
-            return
-        end
-        local list, present, changed = {}, {}, false
-        for _, model in ipairs(folder:GetChildren()) do
-            local item=readModel(model)
-            if item then
-                present[model]=true
-                if not seen[model] then
-                    seen[model]=true
-                    item.existing=not folderReady
-                    table.insert(history,1,item)
-                    if #history>30 then table.remove(history) end
-                    changed=true
+        local list, changed = {}, false
+        for model in pairs(candidates) do
+            if not model:IsDescendantOf(workspace) then
+                candidates[model], seen[model] = nil, nil
+            else
+                local item=readModel(model)
+                if item then
+                    if not seen[model] then
+                        seen[model]=true
+                        item.existing=initialScan
+                        table.insert(history,1,item)
+                        if #history>30 then table.remove(history) end
+                        changed=true
+                    end
+                    if not (item.p and item.m and item.m>0 and item.p>=item.m) then table.insert(list,item) end
                 end
-                -- Fully filled models are briefly present during the pop animation.
-                if not (item.p and item.m and item.m>0 and item.p>=item.m) then table.insert(list,item) end
             end
         end
-        for model in pairs(seen) do if not present[model] then seen[model]=nil end end
-        folderReady=true
+        initialScan=false
         table.sort(list,function(a,b)
             if a.level~=b.level then return a.level>b.level end
             if a.zone~=b.zone then return a.zone<b.zone end
-            return (a.model:GetAttribute("PuffshroomId") or 0)<(b.model:GetAttribute("PuffshroomId") or 0)
+            return (tonumber(a.model:GetAttribute("PuffshroomId")) or 0)<(tonumber(b.model:GetAttribute("PuffshroomId")) or 0)
         end)
-        spawnStatus.Text=#list==0 and "No active Puffshrooms" or string.format("%d active Puffshroom%s",#list,#list==1 and "" or "s")
+        spawnStatus.Text=#list==0 and "No visible Puffshrooms" or string.format("%d active Puffshroom%s",#list,#list==1 and "" or "s")
         spawnStatus.TextColor3=#list>0 and THEME.Green or THEME.Muted
         updateActive(list)
-        if changed then updateHistory() end
+        if changed or #history==0 then updateHistory() end
     end
+    -- Do not depend on any particular Workspace folder path. Scan once and track
+    -- newly replicated instances thereafter rather than scanning every half second.
+    connect(workspace.DescendantAdded, discover)
+    connect(workspace.DescendantRemoving, function(object)
+        if candidates[object] then candidates[object], seen[object] = nil, nil end
+    end)
     task.spawn(function()
+        local scan = workspace:GetDescendants()
+        for index, object in ipairs(scan) do
+            if not gui.Parent then return end
+            if object:IsDescendantOf(workspace) then discover(object) end
+            if index % 1500 == 0 then task.wait() end
+        end
+        scan = nil
         while gui.Parent do
             local ok=pcall(update)
             if not ok then spawnStatus.Text="Tracker data unavailable"; spawnStatus.TextColor3=THEME.Muted end
@@ -2394,4 +2472,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.1] Successfully loaded!")
+print("[BTH Hub v1.5.2] Successfully loaded!")
