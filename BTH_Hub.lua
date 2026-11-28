@@ -1,4 +1,4 @@
--- BTH Hub v1.0.4
+-- BTH Hub v1.0.5
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -438,7 +438,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.0.4", 5)
+infoRow(homePanel, "BTH Hub v1.0.5", 5)
 heading(farmLeft, "FARMING", 1)
 local generation = 0
 local setDigVisual
@@ -470,14 +470,29 @@ setDigVisual = makeToggle(farmLeft, "Auto Dig", 2, function(value)
 end)
 -- Hive teleport: look up the current claim at click time.
 local function getHiveDestination()
-    local platforms = workspace:FindFirstChild("HivePlatforms")
-    if not platforms then return nil, "Hive platforms not found" end
+    local platforms = workspace:FindFirstChild("HivePlatforms", true)
 
     local honeycombRef = Player:FindFirstChild("Honeycomb")
     local honeycomb = honeycombRef and honeycombRef:IsA("ObjectValue")
         and honeycombRef.Value
 
-    for _, platform in ipairs(platforms:GetChildren()) do
+    local candidates = {}
+    if platforms then
+        for _, platform in ipairs(platforms:GetChildren()) do
+            candidates[#candidates + 1] = platform
+        end
+    end
+    local seen = {}
+    for _, object in ipairs(workspace:GetDescendants()) do
+        if object.Name == "PlayerRef" and object:IsA("ObjectValue") and object.Value == Player then
+            local parent = object.Parent
+            if parent and not seen[parent] then
+                seen[parent] = true
+                candidates[#candidates + 1] = parent
+            end
+        end
+    end
+    for _, platform in ipairs(candidates) do
         local playerRef = platform:FindFirstChild("PlayerRef")
         local hiveRef = platform:FindFirstChild("Hive")
         local ownsPlatform = playerRef and playerRef:IsA("ObjectValue")
@@ -486,7 +501,7 @@ local function getHiveDestination()
             and hiveRef.Value == honeycomb
 
         if ownsPlatform or ownsHive then
-            local marker = platform:FindFirstChild("HiveRespawnPoint")
+            local marker = platform:FindFirstChild("HiveRespawnPoint", true)
             if marker and marker:IsA("BasePart") then
                 return marker.CFrame + Vector3.new(0, 3, 0)
             end
@@ -494,11 +509,11 @@ local function getHiveDestination()
             if base and base:IsA("BasePart") then
                 return base.CFrame + Vector3.new(0, 3, 0)
             end
-            return nil, "Hive destination not found"
+            -- Continue checking other matching candidates.
         end
     end
 
-    return nil, "Claim a hive first"
+    return nil, "Owned hive destination not found"
 end
 
 heading(tpLeft, "FIELD & HIVE", 1)
@@ -628,4 +643,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.0.4] Successfully loaded!")
+print("[BTH Hub v1.0.5] Successfully loaded!")
