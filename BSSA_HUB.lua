@@ -9,7 +9,7 @@
 -- PART 1: SERVICES, CONFIGURATION & STATE
 -- ============================================================
 
-local HUB_VERSION = "2.2.86"
+local HUB_VERSION = "2.2.87"
 local HUB_BUILD = "Glitch Challenge"
 
 local Players = game:GetService("Players")
@@ -2098,6 +2098,7 @@ do
         if value then
             speedEnabled = true
             applySpeedBuff()
+            setStatus("Speed Buff on")
         else
             releaseSpeedBuff()
             setStatus("Speed Buff off - reset character to restore speed")
