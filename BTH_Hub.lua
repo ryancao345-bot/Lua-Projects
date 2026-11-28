@@ -1,4 +1,4 @@
--- BTH Hub v1.5.5
+-- BTH Hub v1.5.7
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.5", 5)
+infoRow(homePanel, "BTH Hub v1.5.7", 5)
 -- Independent movement setting. Do not include it in Farming's master toggle.
 do
     local targetSpeed = 45
@@ -489,7 +489,7 @@ do
             h.WalkSpeed = targetSpeed
         end
     end
-    makeToggle(movementPanel, "Speed Boost", 2, function(value)
+    local _, requestSpeedBoost = makeToggle(movementPanel, "Speed Boost", 2, function(value)
         enabled = value
         if enabled then updateSpeed() else releaseSpeed() end
     end)
@@ -533,6 +533,8 @@ do
         enabled = false
         releaseSpeed()
     end)
+    -- Enable by default through the same path as a manual toggle click.
+    requestSpeedBoost(true)
 end
 heading(farmLeft, "FARMING", 2)
 local setDigVisual, requestDig
@@ -1094,7 +1096,7 @@ local function eligibleTarget(record, zone, root)
     return eligibleToken(record, zone, root)
 end
 local function tokenPriority(record)
-    if record.kind == "bubble" then return 0 end
+    if record.kind == "bubble" then return 1 end
     if record.name:lower():gsub("[^%w]", "") == "tokenlink" then return 2 end
     return 1
 end
@@ -1559,7 +1561,7 @@ local function collectStep(zone, root)
             end
         end
     end
-    -- Bubbles are strictly below every eligible ordinary token.
+    -- Bubbles share ordinary-token priority; distance breaks ties.
     for _, record in pairs(bubbleRecords) do
         if now >= record.retryAt and eligibleTarget(record, zone, root) then
             local distance = horizontalDistance(root.Position, record.origin)
@@ -2674,4 +2676,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.5] Successfully loaded!")
+print("[BTH Hub v1.5.7] Successfully loaded!")
