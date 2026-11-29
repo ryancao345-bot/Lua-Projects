@@ -1,4 +1,4 @@
--- BTH Hub v1.6.30
+-- BTH Hub v1.6.31
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.30", 5)
+infoRow(homePanel, "BTH Hub v1.6.31", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -2188,53 +2188,109 @@ do
     end
     makeButton(left, "Teleport to Wind Shrine", 2, function() teleportBoost(shrine) end)
     makeButton(right, "Teleport to Boost Market", 2, function() teleportBoost(market) end)
-    local result = create("TextLabel", {Size=UDim2.new(1,0,0,130), LayoutOrder=4, BackgroundTransparency=1, Text="Stand at the shrine to donate one Enzyme.", TextSize=11, Font=FONT, TextColor3=THEME.Muted, TextWrapped=true, TextXAlignment=Enum.TextXAlignment.Left, TextYAlignment=Enum.TextYAlignment.Top, Parent=left})
-    makeButton(left, "Donate 1 Enzyme", 3, function()
+    local function statusLabel(parent, message)
+        return create("TextLabel", {Size=UDim2.new(1,0,0,130), LayoutOrder=4, BackgroundTransparency=1, Text=message, TextSize=11, Font=FONT, TextColor3=THEME.Muted, TextWrapped=true, TextXAlignment=Enum.TextXAlignment.Left, TextYAlignment=Enum.TextYAlignment.Top, Parent=parent})
+    end
+    local result = statusLabel(left, "Stand at the Wind Shrine to donate one Enzyme.")
+    local marketResult = statusLabel(right, "50 Tickets + 1T Honey. Market cooldown: 30 minutes.")
+    local function nearInteraction(spec)
+        local root = liveRoot()
+        if not root then return false end
+        local part = interactionPart(spec)
+        local center = part and part.Position or spec.position
+        -- The saved position is the exact exported interaction center. The
+        -- shrine server independently validates range (45 studs), bees,
+        -- cooldown and inventory. Do not require a client-streamed NPC part.
+        return (root.Position-center).Magnitude <= 25
+    end
+    local function getServices()
+        local client = rs:FindFirstChild("Client")
+        local systems = client and client:FindFirstChild("Systems")
+        local cacheModule = systems and systems:FindFirstChild("ClientStatCache")
+        local network = shared and shared:FindFirstChild("Network")
+        local eventsModule = network and network:FindFirstChild("Events")
+        local core = shared and shared:FindFirstChild("Core")
+        local statToolsModule = core and core:FindFirstChild("StatTools")
+        local timeModule = core and core:FindFirstChild("OsTime")
+        if not cacheModule or not eventsModule or not statToolsModule or not timeModule then return nil end
+        return require(cacheModule), require(eventsModule), require(statToolsModule), require(timeModule)
+    end
+    local function runBoostAction(spec, label, action)
         if busy or teleportBusy then return end
         if State.farm or State.dig then setStatus("Disable Auto Farm and Auto Dig first"); return end
         busy = true
         task.spawn(function()
             local ok, err = pcall(function()
-                local root = liveRoot()
-                if not root then result.Text = "Character not ready."; return end
-                local part = interactionPart(shrine)
-                local center = part and part.Position or shrine.position
-                if (root.Position-center).Magnitude > 25 then result.Text = "Stand at the Wind Shrine before donating."; return end
-                if not part then streamLocation(shrine.position); part = interactionPart(shrine) end
-                -- Require live shrine confirmation, not just a saved coordinate, for a purchase.
-                root = liveRoot()
+                if not nearInteraction(spec) then label.Text = "Stand at the " .. spec.label .. " first."; return end
+                local cache, events, statTools, now = getServices()
+                if not cache then label.Text = "Game services not ready; retry shortly."; return end
+                local stats = cache:Get()
+                if not stats or not stats.Eggs then label.Text = "Inventory not ready."; return end
                 if not gui.Parent or State.farm or State.dig then return end
-                if not root or not part or (root.Position-part.Position).Magnitude > 25 then
-                    result.Text = "Shrine interaction not loaded. Approach its circle and retry."; return
-                end
-                local client = rs:FindFirstChild("Client")
-                local systems = client and client:FindFirstChild("Systems")
-                local cache = systems and systems:FindFirstChild("ClientStatCache")
-                local stats = cache and require(cache):Get()
-                if not stats or not stats.Eggs then result.Text = "Inventory not ready."; return end
-                if (tonumber(stats.Eggs.Enzymes) or 0) < 1 then result.Text = "Not enough Enzymes."; return end
-                local network = shared and shared:FindFirstChild("Network")
-                local eventsModule = network and network:FindFirstChild("Events")
-                if not eventsModule then result.Text = "Shrine service unavailable."; return end
-                local events = require(eventsModule)
-                result.Text = "Donating 1 Enzyme..."
-                -- Same request as the native confirmation; the server checks cooldown and eligibility.
-                local response = events.ClientCall("WindShrineDonation", "Enzymes", 1)
-                if not gui.Parent then return end
-                if type(response)=="table" then
-                    local lines = {}
-                    for _, line in ipairs(response) do if type(line)=="string" then table.insert(lines,line) end end
-                    result.Text = #lines>0 and table.concat(lines,"\n") or "Check shrine rewards and inventory."
-                else
-                    result.Text = "No confirmed response. Check inventory before retrying."
-                end
-                setStatus("Shrine response received")
+                if not nearInteraction(spec) then label.Text = "Stand at the " .. spec.label .. " first."; return end
+                action(cache, events, statTools, now, stats)
             end)
             busy = false
-            if not ok and gui.Parent then result.Text = "Donation not confirmed. Check inventory before retrying."; warn("[BTH] Shrine donation:", err) end
+            if not ok and gui.Parent then
+                label.Text = "Request not confirmed. Check inventory and buffs before retrying."
+                warn("[BTH] " .. spec.label .. ":", err)
+            end
+        end)
+    end
+    makeButton(left, "Donate 1 Enzyme", 3, function()
+        runBoostAction(shrine, result, function(cache, events, statTools, now, stats)
+            if (tonumber(stats.Eggs.Enzymes) or 0) < 1 then result.Text = "Not enough Enzymes."; return end
+            local config = shared and shared:FindFirstChild("Config")
+            local cd = config and config:FindFirstChild("WindShrineCooldown")
+            if cd and cd:IsA("NumberValue") then
+                local remaining = cd.Value - (now() - (statTools.GetLastCooldownTime(stats, "WindShrine") or 0))
+                if remaining > 0 then result.Text = "Shrine cooldown: " .. math.ceil(remaining) .. "s remaining."; return end
+            end
+            result.Text = "Donating 1 Enzyme..."
+            local response = events.ClientCall("WindShrineDonation", "Enzymes", 1)
+            if not gui.Parent then return end
+            if type(response)=="table" then
+                local lines = {}
+                for _, line in ipairs(response) do if type(line)=="string" then table.insert(lines,line) end end
+                result.Text = #lines>0 and table.concat(lines,"\n") or "Check shrine rewards and inventory."
+            else
+                result.Text = "No confirmed response. Check inventory before retrying."
+            end
+            setStatus("Shrine request finished")
         end)
     end)
-    create("TextLabel", {Size=UDim2.new(1,0,0,62), LayoutOrder=3, BackgroundTransparency=1, Text="Use the normal market interface after teleporting. Disable farming before using either shortcut.", TextSize=11, Font=FONT, TextColor3=THEME.Muted, TextWrapped=true, TextXAlignment=Enum.TextXAlignment.Left, TextYAlignment=Enum.TextYAlignment.Top, Parent=right})
+    makeButton(right, "Buy Stump Field Boost", 3, function()
+        runBoostAction(market, marketResult, function(cache, events, statTools, now, stats)
+            local tag = "BMBuyBoost Market"
+            local before = statTools.GetLastCooldownTime(stats, tag) or 0
+            local remaining = 1800 - (now() - before)
+            if remaining > 0 then marketResult.Text = "Market cooldown: " .. math.ceil(remaining) .. "s remaining."; return end
+            local gameFolder = rs:FindFirstChild("Game")
+            local economy = gameFolder and gameFolder:FindFirstChild("ItemsAndEconomy")
+            local packageModule = economy and economy:FindFirstChild("ItemPackages")
+            if not packageModule then marketResult.Text = "Market inventory service not ready."; return end
+            local itemPackages = require(packageModule)
+            if not itemPackages.PlayerHas({Category="Honey", Amount=1000000000000}, stats)
+                or not itemPackages.PlayerHas({Category="Eggs", Type="Ticket", Amount=50}, stats) then
+                marketResult.Text = "Requires 50 Tickets and 1T Honey."; return
+            end
+            if not gui.Parent or State.farm or State.dig or not nearInteraction(market) then return end
+            marketResult.Text = "Purchasing Stump Field Boost..."
+            -- Exactly one normal purchase request. No automatic retries.
+            events.ClientCall("BoostMarketEvent", {Action="PurchaseBoost", MarketName="Boost Market", Boost="Stump Field Market Boost"})
+            for _ = 1, 20 do
+                task.wait(0.25)
+                if not gui.Parent then return end
+                local current = type(cache.Peek)=="function" and cache:Peek() or cache:Get()
+                if current and (statTools.GetLastCooldownTime(current, tag) or 0) > before then
+                    marketResult.Text = "Market purchase confirmed. Cooldown: 30 minutes."
+                    setStatus("Market purchase confirmed")
+                    return
+                end
+            end
+            marketResult.Text = "Purchase not confirmed yet. Check Stump buff and game alerts before retrying."
+        end)
+    end)
 end
 
 -- Read-only Puffshroom tracker. No changes to farming or master toggles.
@@ -2979,4 +3035,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.30] Successfully loaded!")
+print("[BTH Hub v1.6.31] Successfully loaded!")
