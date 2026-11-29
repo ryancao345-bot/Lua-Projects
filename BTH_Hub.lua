@@ -1,4 +1,4 @@
--- BTH Hub v1.6.13
+-- BTH Hub v1.6.14
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.13", 5)
+infoRow(homePanel, "BTH Hub v1.6.14", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -2891,10 +2891,13 @@ do
     local avgLabel = infoRow(right, "Average pollen amp: --", 3)
     local peakLabel = infoRow(right, "Highest pollen amp: --", 4)
     local capLabel = infoRow(right, "At x100 cap: --", 5)
-    infoRow(right, "Assigned amp; not actual pollen gain", 6)
+    local relativeLabel = infoRow(right, "Relative tracking: --", 6)
+    infoRow(right, "Relative = since first seen", 7)
 
     local playerGui = Player:WaitForChild("PlayerGui")
     local labels = {}
+    local baselines = {}
+    local diagnosticPrinted = false
     local updateConnection
     local elapsed = 0
     local function removeLabel(model)
@@ -2911,6 +2914,7 @@ do
         avgLabel.Text = "Average pollen amp: --"
         peakLabel.Text = "Highest pollen amp: --"
         capLabel.Text = "At x100 cap: --"
+        relativeLabel.Text = "Relative tracking: --"
     end
     local function makeLabel(model, body)
         local billboard = create("BillboardGui", {
@@ -2966,6 +2970,82 @@ do
         if math.abs(logHits - hits) < 0.0001 then return hits end
         return nil
     end
+    -- Capacity starts at 10000 in this export; Electrocute doubles it.
+    -- The visible capacity text is rounded, so changes are relative estimates only.
+    local suffixes = {"k", "M", "B", "T", "qd", "Qn", "Sx", "Sp", "Oc", "No", "De", "UDe", "DDe", "TdD", "QdD", "QnD", "SxD", "SpD", "OcD", "NoD", "Vgn", "UVg", "DVg", "TVg", "QdVg", "QnVg", "SxVg", "SpVg", "OcVg", "NoVg", "Tg"}
+    local scales = {[""] = 1}
+    for i, suffix in ipairs(suffixes) do scales[suffix:lower()] = 10 ^ (3 * i) end
+    local function readCapacity(body)
+        local attach = body:FindFirstChild("GuiAttach") or body:FindFirstChild("BillboardGui")
+        if not attach then return nil end
+        local root = attach
+        if attach:IsA("Attachment") then
+            root = attach:FindFirstChild("Gui") or attach:FindFirstChildWhichIsA("BillboardGui")
+        end
+        if not root then return nil end
+        local bar = root:FindFirstChild("Bar", true)
+        local label = (bar and bar:FindFirstChild("TextLabel")) or root:FindFirstChild("BalloonPollen", true)
+        local function parse(text)
+            local tail = text:match("/([^/]+)$")
+            if not tail then return nil end
+            tail = tail:gsub(",", ""):gsub("%s", "")
+            local n = tonumber(tail)
+            if n and n > 0 and n < math.huge then return n end
+            local number, suffix = tail:match("^(%d+%.?%d*)(%a+)$")
+            local scale = suffix and scales[suffix:lower()]
+            local value = number and scale and tonumber(number) * scale
+            if value and value > 0 and value < math.huge then return value end
+        end
+        if label and label:IsA("TextLabel") then
+            local capacity = parse(label.Text)
+            if capacity then return capacity end
+        end
+        for _, obj in ipairs(root:GetDescendants()) do
+            if obj:IsA("TextLabel") then
+                local capacity = parse(obj.Text)
+                if capacity then return capacity end
+            end
+        end
+    end
+    local function doublingCount(ratio, tolerance)
+        if not validMultiplier(ratio) then return nil end
+        local n = math.log(ratio) / math.log(2)
+        local rounded = math.floor(n + 0.5)
+        if math.abs(n - rounded) <= tolerance then return rounded end
+    end
+    local function readAmplification(model, body)
+        local raw = model:GetAttribute("PollenMultiplier")
+        if validMultiplier(raw) then return raw, "direct", hitCount(raw) end
+        local cap = model:GetAttribute("CapacityMultiplier")
+        if type(cap) == "number" then
+            local hits = doublingCount(cap / 10000, 0.0001)
+            if hits then return 1.5 ^ hits, "capacity attribute", hits end
+        end
+        local capacity = readCapacity(body)
+        if not capacity then return nil end
+        local base = baselines[model]
+        if not base then
+            base = capacity
+            baselines[model] = base
+        end
+        local hits = doublingCount(capacity / base, 0.025)
+        if not hits then return nil end
+        return 1.5 ^ hits, "relative", hits
+    end
+    local function printDiagnostic(model, body)
+        if diagnosticPrinted then return end
+        diagnosticPrinted = true
+        print("[BTH] Balloon diagnostic: " .. model:GetFullName())
+        for _, object in ipairs({model, body}) do
+            local attrs = {}
+            for k, v in pairs(object:GetAttributes()) do
+                attrs[#attrs + 1] = k .. "=" .. tostring(v)
+            end
+            table.sort(attrs)
+            print("[BTH] " .. object.Name .. " attributes: " .. table.concat(attrs, "; "))
+        end
+        print("[BTH] Visible capacity: " .. tostring(readCapacity(body)))
+    end
     local discovered = {}
     local scanAt = 0
     local function scanModels()
@@ -2986,6 +3066,7 @@ do
         local folder = balloons and balloons:FindFirstChild("FieldBalloons")
         local seen, candidates = {}, {}
         local count, total, peak, capped, missing, owned, other, unknown = 0, 0, 0, 0, 0, 0, 0, 0
+        local relative, derived, observed = 0, 0, 0
         if os.clock() >= scanAt then scanModels() end
         for model in pairs(discovered) do
             if model:IsDescendantOf(workspace) then candidates[model] = true
@@ -3013,6 +3094,8 @@ do
                     other = other + 1
                 else
                     owned = owned + 1
+                    local raw, source, hits = readAmplification(model, body)
+                    if source ~= "direct" then printDiagnostic(model, body) end
                     if validMultiplier(raw) then
                         seen[model] = true
                         local effective = math.min(raw, 100)
@@ -3023,16 +3106,24 @@ do
                         end
                         record = record or makeLabel(model, body)
                         record.gui.StudsOffsetWorldSpace = Vector3.new(0, body.Size.Y * 0.5 + 2, 0)
-                        record.main.Text = "x" .. fmt(effective) .. (raw >= 100 and " CAP" or "")
-                        record.main.TextColor3 = raw >= 100 and THEME.Green or THEME.Text
-                        local hits = hitCount(raw)
-                        local detail = hits and (tostring(hits) .. " hits") or "Hits unknown"
-                        if raw > 100 then detail = detail .. " | raw x" .. fmt(raw) end
-                        record.sub.Text = detail
-                        count = count + 1
-                        total = total + effective
-                        peak = math.max(peak, effective)
-                        if raw >= 100 then capped = capped + 1 end
+                        if source == "relative" then
+                            record.main.Text = "~x" .. fmt(raw) .. " gain"
+                            record.main.TextColor3 = THEME.Muted
+                            record.sub.Text = tostring(hits) .. " hits since seen"
+                            relative = relative + 1
+                            if hits > 0 then observed = observed + 1 end
+                        else
+                            record.main.Text = (source == "direct" and "x" or "~x") .. fmt(effective) .. (raw >= 100 and " CAP" or "")
+                            record.main.TextColor3 = raw >= 100 and THEME.Green or THEME.Text
+                            local detail = hits and (tostring(hits) .. " hits") or "Hits unknown"
+                            if source ~= "direct" then detail = detail .. " (cap)"; derived = derived + 1 end
+                            if raw > 100 then detail = detail .. " | raw x" .. fmt(raw) end
+                            record.sub.Text = detail
+                            count = count + 1
+                            total = total + effective
+                            peak = math.max(peak, effective)
+                            if raw >= 100 then capped = capped + 1 end
+                        end
                     else
                         missing = missing + 1
                     end
@@ -3042,10 +3133,16 @@ do
         for model in pairs(labels) do
             if not seen[model] then removeLabel(model) end
         end
+        for model in pairs(baselines) do
+            if not candidates[model] then baselines[model] = nil end
+        end
+        relativeLabel.Text = string.format("Relative: %d | Changed: %d", relative, observed)
         if owned == 0 then
             status.Text = string.format("No owned field balloons | Other: %d | Unknown: %d", other, unknown)
-        elseif missing > 0 then
-            status.Text = string.format("On | %d without amp data", missing)
+        elseif relative > 0 or missing > 0 then
+            status.Text = string.format("Direct/derived: %d | Relative: %d | Missing: %d", count, relative, missing)
+        elseif derived > 0 then
+            status.Text = string.format("On | %d capacity-derived", derived)
         else
             status.Text = folder and "Balloon overlay: On" or "On | Fallback detection"
         end
@@ -3059,6 +3156,8 @@ do
         elapsed = 0
         scanAt = 0
         table.clear(discovered)
+        table.clear(baselines)
+        diagnosticPrinted = false
         clearLabels()
     end
     local function safeRefresh()
@@ -3193,4 +3292,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.13] Successfully loaded!")
+print("[BTH Hub v1.6.14] Successfully loaded!")
