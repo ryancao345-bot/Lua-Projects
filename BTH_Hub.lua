@@ -1,4 +1,4 @@
--- BTH Hub v1.5.13
+-- BTH Hub v1.5.14
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.13", 5)
+infoRow(homePanel, "BTH Hub v1.5.14", 5)
 -- Independent movement setting. Do not include it in Farming's master toggle.
 do
     local targetSpeed = 60
@@ -540,7 +540,7 @@ heading(farmLeft, "FARMING", 2)
 local setDigVisual, requestDig
 local digError
 -- The farm-specific check is assigned after the field and flower helpers load.
-local canDigFarm = function() return false end
+local canDigFarm = function() return false, "Initializing" end
 setDigVisual, requestDig = makeToggle(farmLeft, "Auto Dig", 3, function(value)
     State.dig = value
     digError = nil
@@ -550,35 +550,72 @@ setDigVisual, requestDig = makeToggle(farmLeft, "Auto Dig", 3, function(value)
     end
 end)
 -- Auto Dig is independently enabled. During Auto Farm, pause it outside the field phase.
-local digPayload = buffer.fromstring("BSRP\001\000\000")
-task.spawn(function()
-    while gui.Parent do
+-- Status counts successful local sends, not server acknowledgements or pollen gains.
+do
+    local digLabel = infoRow(farmRight, "Dig: Off", 2)
+    digLabel.Parent.Size = UDim2.new(1, 0, 0, 44)
+    digLabel.TextWrapped = true
+    local digPayload = buffer.fromstring("BSRP\001\000\000")
+    local sent, lastRefresh, lastStatus, lastCheckError = 0, 0, nil, nil
+    local function updateDigStatus(status, color)
+        local now = os.clock()
+        if status ~= lastStatus or now - lastRefresh >= 0.5 then
+            digLabel.Text = "Dig: " .. status .. "\nRequests sent: " .. tostring(sent)
+            digLabel.TextColor3 = color
+            if status ~= lastStatus then
+                digLabel.Parent.Size = UDim2.new(1, 0, 0, color == THEME.Red and 78 or 44)
+            end
+            lastStatus, lastRefresh = status, now
+        end
+    end
+    local function digStep()
+        if not State.dig then
+            if digError then return "Send error: " .. digError:gsub("^.-:%d+: ", ""):sub(1, 90), THEME.Red end
+            return "Off", THEME.Muted
+        end
         local character = Player.Character
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-        local allowed = not State.farm
-        if State.dig and State.farm and State.phase == "Farming" and humanoid and humanoid.Health > 0 then
-            local checked, result = pcall(canDigFarm)
-            allowed = checked and result == true
+        if not humanoid or humanoid.Health <= 0 or not character:FindFirstChild("HumanoidRootPart") then
+            return "Paused - character not ready", THEME.Muted
         end
-        if State.dig and allowed
-            and humanoid and humanoid.Health > 0 and character:FindFirstChild("HumanoidRootPart") then
-            local ok, err = pcall(function() remote:FireServer(digPayload) end)
-            if not ok then
-                digError = tostring(err)
-                if not State.farm then
-                    State.dig = false
-                    setDigVisual(false)
-                    modeLabel.Text = "Mode: Idle"
-                    setStatus("Auto Dig error")
-                end
-                warn("[BTH] Auto Dig:", err)
-            else
-                digError = nil
+        if State.farm then
+            if State.phase ~= "Farming" then
+                return "Paused - " .. State.phase, THEME.Muted
             end
+            local checked, allowed, reason = pcall(canDigFarm)
+            if not checked then
+                local detail = tostring(allowed)
+                if detail ~= lastCheckError then warn("[BTH] Auto Dig eligibility:", detail) end
+                lastCheckError = detail
+                return "Check error - " .. detail:gsub("^.-:%d+: ", ""):sub(1, 90), THEME.Red
+            end
+            lastCheckError = nil
+            if allowed ~= true then return "Paused - " .. (reason or "Not eligible"), THEME.Muted end
         end
-        task.wait(0.1)
+        local ok, err = pcall(function() remote:FireServer(digPayload) end)
+        if not ok then
+            digError = tostring(err)
+            if not State.farm then
+                State.dig = false
+                setDigVisual(false)
+                modeLabel.Text = "Mode: Idle"
+                setStatus("Auto Dig error")
+            end
+            warn("[BTH] Auto Dig:", err)
+            return "Send error: " .. digError:gsub("^.-:%d+: ", ""):sub(1, 90), THEME.Red
+        end
+        digError = nil
+        sent += 1
+        return "Sending", THEME.Green
     end
-end)
+    task.spawn(function()
+        while gui.Parent do
+            local status, color = digStep()
+            updateDigStatus(status, color)
+            task.wait(0.1)
+        end
+    end)
+end
 -- Hive teleport: resolve the current claim using the game's hive identifiers.
 local function getHiveDestination()
     local platforms = workspace:FindFirstChild("HivePlatforms")
@@ -813,11 +850,11 @@ local function goTo(destination, stillActive)
 end
 
 heading(farmRight, "FARM STATUS", 1)
-local fieldLabel = infoRow(farmRight, "Field: None", 2)
-local pollenLabel = infoRow(farmRight, "Backpack: --", 3)
-local cycleLabel = infoRow(farmRight, "Cycles: 0", 4)
-local phaseLabel = infoRow(farmRight, "Phase: Idle", 5)
-local sourceLabel = infoRow(farmRight, "Stats: Waiting", 6)
+local fieldLabel = infoRow(farmRight, "Field: None", 3)
+local pollenLabel = infoRow(farmRight, "Backpack: --", 4)
+local cycleLabel = infoRow(farmRight, "Cycles: 0", 5)
+local phaseLabel = infoRow(farmRight, "Phase: Idle", 6)
+local sourceLabel = infoRow(farmRight, "Stats: Waiting", 7)
 local farmGeneration = 0
 local conversionWorker
 local function cancelConversionWorker()
@@ -838,7 +875,7 @@ local bubbleRecords = {}
 local tokenTarget
 local tokenGoal
 local idlePatch = {zone=nil, target=nil, scanAt=0, checkAt=0, flowers={}, grid={}, deadline=0, fallback=nil, moveAt=0, settledAt=nil}
-local tokenStatus = infoRow(farmRight, "Token: --", 7)
+local tokenStatus = infoRow(farmRight, "Token: --", 8)
 local espEnabled = true
 local espFolder = Instance.new("Folder")
 espFolder.Name = "BTH_TokenESP"
@@ -902,8 +939,8 @@ end
 local function liveToken(record)
     return tokenVisualPresent(record) and not record.retired and visibleDecal(record.part)
 end
-local tokenScanLabel = infoRow(farmRight, "Detected: --", 8)
-infoRow(farmRight, "Excluded: 0 | F8: Debug", 9).Name = "BTH_FilterCount"
+local tokenScanLabel = infoRow(farmRight, "Detected: --", 9)
+infoRow(farmRight, "Excluded: 0 | F8: Debug", 10).Name = "BTH_FilterCount"
 local tokenFolders = {}
 local nextFolderScan = 0
 local fallbackCandidates = {}
@@ -1578,12 +1615,17 @@ do
     end
     -- Flower data is a movement hint, never a prerequisite for collection.
     canDigFarm=function()
-        if not State.farm or State.phase~="Farming" or not selectedField then return false end
+        if not State.farm then return false, "Auto Farm off" end
+        if State.phase~="Farming" then return false, State.phase end
+        if not selectedField then return false, "No selected field" end
         local zone=getField(selectedField)
+        if not zone then return false, "Field unavailable" end
         local root=liveRoot()
-        if not zone or not root or not inField(zone,root.Position) then return false end
+        if not root then return false, "Character not ready" end
+        if not inField(zone,root.Position) then return false, "Outside selected field" end
         local pollen,capacity=readPollen()
-        return not (pollen~=nil and capacity~=nil and pollen>=capacity)
+        if pollen~=nil and capacity~=nil and pollen>=capacity then return false, "Backpack full" end
+        return true
     end
     idleStep=function(zone,root,now)
         refreshIdleFlowers(zone,now)
@@ -2141,8 +2183,22 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                             else
                                 statsMissingAt = nil
                                 if not inField(zone, root.Position) then
-                                    farmStatus("Returning", "Going to " .. name)
-                                    if not move(fieldDestination(zone), "Field travel") then return end
+                                    -- Drift is recoverable. Clear the old movement target and
+                                    -- recenter before collecting, retrying once if displaced.
+                                    farmStatus("Returning", "Outside field - returning to center")
+                                    local recovered, why = false, nil
+                                    for attempt = 1, 2 do
+                                        if not active() then return end
+                                        local moved
+                                        moved, why = goTo(fieldDestination(zone), active)
+                                        if not active() then return end
+                                        root = liveRoot()
+                                        if moved and root and inField(zone, root.Position) then
+                                            recovered = true
+                                            break
+                                        end
+                                    end
+                                    if not recovered then error("Field recovery: " .. tostring(why or "Still outside selected field")) end
                                 end
                                 if not active() then return end
                                 if digError then error("Auto Dig: " .. digError) end
@@ -2869,4 +2925,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.13] Successfully loaded!")
+print("[BTH Hub v1.5.14] Successfully loaded!")
