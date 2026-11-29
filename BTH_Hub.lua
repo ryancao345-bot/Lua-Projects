@@ -1,4 +1,4 @@
--- BTH Hub v1.6.12
+-- BTH Hub v1.6.13
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.12", 5)
+infoRow(homePanel, "BTH Hub v1.6.13", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -997,129 +997,35 @@ local teleportBusy = false
 local setFarmVisual, requestFarm
 local farmCycles = 0
 local selectedField
--- Collectible visuals are created by CollectiblesAnimator in workspace.Collectibles.
--- Parts are pooled; the CollectibleID, not the part instance alone, identifies a token.
-local tokenRecords = {}
+-- Bubble-only farming: native Permanent Token Link handles ability tokens.
 local bubbleRecords = {}
-local tokenTarget
-local tokenGoal
-local pendingPickups = {} -- confirmation happens in the background, never while standing still
+local bubbleTarget
+local movementGoal
+local pendingBubbles = {} -- confirmation never blocks movement
 local idlePatch = {zone=nil, target=nil, scanAt=0, checkAt=0, flowers={}, grid={}, deadline=0, fallback=nil, moveAt=0, settledAt=nil}
-local tokenStatus = infoRow(farmRight, "Token: --", 8)
-local espEnabled = true
-local espFolder = Instance.new("Folder")
-espFolder.Name = "BTH_TokenESP"
-espFolder.Parent = workspace
-local function removeBox(record)
-    if record.box then record.box:Destroy(); record.box = nil end
-    if record.proxy then record.proxy:Destroy(); record.proxy = nil end
-end
-local function removeRecord(part)
-    local record = tokenRecords[part]
-    if record then
-        removeBox(record)
-        tokenRecords[part] = nil
-    end
-end
-local function resetTokenTarget()
-    tokenTarget = nil
-    tokenGoal = nil
-    if tokenStatus.Parent then tokenStatus.Text = "Token: --" end
-end
--- Match exported tokens first; support older client visuals without the debug attributes.
-local function tokenId(part)
-    return part:GetAttribute("CollectibleID") or part.Name:match("^[Cc]ollectible_(.+)$") or part
-end
-local function visibleDecal(part)
-    for _, child in ipairs(part:GetChildren()) do
-        if child:IsA("Decal") and child.Texture ~= "" and child.Transparency < 0.98 then
-            return true
-        end
-    end
-    return false
-end
-local function isToken(part, trustedFolder)
-    if not part:IsA("BasePart") or not part:IsDescendantOf(workspace) then return false end
-    if part:IsDescendantOf(espFolder) or part:GetAttribute("TreasureID") ~= nil then return false end
-    local name = part.Name:lower()
-    if name:find("treasure", 1, true) then return false end
-    if not visibleDecal(part) then return false end
-    if part:GetAttribute("CollectibleID") ~= nil or name:match("^collectible_") then return true end
-    -- Only relax the metadata requirement inside a dedicated token container.
-    return trustedFolder == true and part.Anchored and not part.CanCollide
-end
--- Visual lifetime is separate from pickup eligibility. Collected tokens
--- remain in the world while the native animator lifts, rotates and shrinks them.
-local function tokenVisualPresent(record)
-    if not record or tokenRecords[record.part] ~= record then return false end
-    local part = record.part
-    if part.Parent ~= record.parent or not part:IsDescendantOf(workspace)
-        or tokenId(part) ~= record.id then return false end
-    -- Roblox clamps part dimensions above zero; the animator requests zero at
-    -- its final frame. For transparent-bodied tokens, retain visible decals.
-    if part.Size.Magnitude <= 0.01 then return false end
-    if part.Transparency < 1 then return true end
-    for _, child in ipairs(part:GetChildren()) do
-        if child:IsA("Decal") and child.Texture ~= "" and child.Transparency < 1 then
-            return true
-        end
-    end
-    return false
-end
-local function liveToken(record)
-    return tokenVisualPresent(record) and not record.retired and visibleDecal(record.part)
-end
-local tokenScanLabel = infoRow(farmRight, "Detected: --", 9)
-infoRow(farmRight, "Excluded: 0 | F8: Debug", 10).Name = "BTH_FilterCount"
-local tokenFolders = {}
-local nextFolderScan = 0
-local fallbackCandidates = {}
+local targetStatus = infoRow(farmRight, "Target: --", 8)
+local bubbleScanLabel = infoRow(farmRight, "Bubbles: --", 9)
 local bubbleFolders = {}
-local function registerTokenObject(object)
-    local name = object.Name:lower()
+local nextFolderScan = 0
+local function resetBubbleTarget()
+    bubbleTarget = nil
+    movementGoal = nil
+    if targetStatus.Parent then targetStatus.Text = "Target: --" end
+end
+local function registerBubbleFolder(object)
     if object:IsA("Folder") or object:IsA("Model") then
+        local name = object.Name:lower()
         if name == "particles" or name == "bubbles" then bubbleFolders[object] = true end
-        if name == "collectibles" or name == "tokens" or name == "collectibletokens" or name == "dupedtokens" then
-            tokenFolders[object] = true
-        end
-    elseif object:IsA("BasePart") and (object:GetAttribute("CollectibleID") ~= nil or name:match("^collectible_")) then
-        fallbackCandidates[object] = true
     end
 end
-local function discoverTokenFolders()
-    table.clear(tokenFolders)
-    table.clear(fallbackCandidates)
+local function discoverBubbleFolders()
     table.clear(bubbleFolders)
-    for _, object in ipairs(workspace:GetDescendants()) do registerTokenObject(object) end
+    for _, object in ipairs(workspace:GetDescendants()) do registerBubbleFolder(object) end
 end
-connect(workspace.DescendantAdded, registerTokenObject)
+connect(workspace.DescendantAdded, registerBubbleFolder)
 connect(workspace.DescendantRemoving, function(object)
-    tokenFolders[object] = nil
     bubbleFolders[object] = nil
-    fallbackCandidates[object] = nil
 end)
-local function ensureBox(record)
-    if record.box then return end
-    local proxy = Instance.new("Part")
-    proxy.Name = "BTH_ESP_Visual_Only"
-    proxy.Anchored = true
-    proxy.CanCollide = false
-    proxy.CanTouch = false
-    proxy.CanQuery = false
-    proxy.Transparency = 1
-    proxy.CastShadow = false
-    proxy.Size = record.part.Size + Vector3.new(0.15, 0.15, 0.15)
-    proxy.CFrame = record.part.CFrame
-    proxy.Parent = espFolder
-    local box = Instance.new("SelectionBox")
-    box.Name = "BTH_ESP_Box"
-    box.Adornee = proxy
-    box.Color3 = Color3.fromRGB(255, 0, 255)
-    box.SurfaceTransparency = 1
-    box.LineThickness = 0.08
-    box.Parent = proxy
-    record.proxy, record.box = proxy, box
-end
 -- The native Bubble effect clones a Part named Bubble into Workspace.Particles.
 -- Treat pooled visuals as transient records; never invoke a pop remote.
 local function bubblePresent(record)
@@ -1143,7 +1049,7 @@ local function refreshBubbles(zone)
                     if not record or record.parent ~= part.Parent
                         or (record.origin - part.Position).Magnitude > 0.5 then
                         record = {part=part, parent=part.Parent, origin=part.Position,
-                            name="Bubble", kind="bubble", retryAt=0}
+                            name=name == "bubble" and "Bubble" or "Gold Bubble", retryAt=0}
                         bubbleRecords[part] = record
                     end
                     if zone and inField(zone, record.origin) then count = count + 1 end
@@ -1156,258 +1062,6 @@ local function refreshBubbles(zone)
     end
     return count
 end
--- Explicit exclusions shared by movement targeting and ESP.
--- Honey Gift, Honey Gift+ and Honey Gift++ produce Honey item tokens.
-local isExcludedToken = (function()
-    local function normalized(value)
-        return tostring(value or ""):lower():gsub("[^%w]", "")
-    end
-    local function textureKey(value)
-        local text = tostring(value or ""):lower():gsub("%s", "")
-        if text == "" then return nil end
-        return text:match("[?&]id=(%d+)") or text:match("rbxassetid://(%d+)")
-            or text:match("^%d+$") or text
-    end
-    local honeyIcons = {["1472135114"]=true}
-    local hasteIcons = {["2594635926"]=true}
-    local sharedHaste = {
-        {icon="65867881", color=Color3.fromRGB(240,240,240)},
-        {icon="65867881", color=Color3.fromRGB(237,219,76)},
-    }
-    local redBoostIcons = {["1442859163"]=true}
-    local bombIcons = {["1442725244"]=true,["1442764904"]=true}
-    local redBombColor = Color3.fromRGB(248,73,40)
-    local linkIcons = {}
-    local function addIcon(set, value)
-        local key = textureKey(value)
-        if key then set[key] = true end
-    end
-    local function addHaste(value, color)
-        local key = textureKey(value)
-        if not key then return end
-        if color then
-            sharedHaste[#sharedHaste+1] = {icon=key, color=color}
-        else
-            hasteIcons[key] = true
-        end
-    end
-    -- Resolve the current replicated definitions, rather than assuming the old
-    -- export's icon IDs are still in use. No server requests or hooks are used.
-    task.spawn(function()
-        local rs = game:GetService("ReplicatedStorage")
-        local data = rs:FindFirstChild("Game")
-        local progression = data and data:FindFirstChild("Progression")
-        local buffs = progression and progression:FindFirstChild("Buffs")
-        if buffs then
-            local redIcon = buffs:FindFirstChild("Red Boost Icon", true)
-            if redIcon and redIcon:IsA("Decal") then addIcon(redBoostIcons, redIcon.Texture) end
-            for _, name in ipairs({"Haste", "Haste+"}) do
-                local icon = buffs:FindFirstChild(name .. " Icon", true)
-                if icon and icon:IsA("Decal") then addHaste(icon.Texture, icon.Color3) end
-            end
-            if buffs:IsA("ModuleScript") then
-                pcall(function()
-                    local defs = require(buffs)
-                    for _, name in ipairs({"Haste", "Haste+"}) do
-                        local def = defs.Get(name)
-                        if def then addHaste(def.Icon, def.Color) end
-                    end
-                end)
-            end
-        end
-        local economy = data and data:FindFirstChild("ItemsAndEconomy")
-        local packages = economy and economy:FindFirstChild("ItemPackages")
-        local honey = packages and packages:FindFirstChild("Honey")
-        local icon = honey and honey:FindFirstChild("HoneyIcon", true)
-        if icon and icon:IsA("Decal") then addIcon(honeyIcons, icon.Texture) end
-        local collectibles = economy and economy:FindFirstChild("Collectibles")
-        local bomb = collectibles and collectibles:FindFirstChild("PollenBomb", true)
-        if bomb then
-            for _, name in ipairs({"Icon", "IconPlus"}) do
-                local decal = bomb:FindFirstChild(name)
-                if decal and decal:IsA("Decal") then addIcon(bombIcons, decal.Texture) end
-            end
-        end
-        local link = collectibles and collectibles:FindFirstChild("Token Link")
-        local linkIcon = link and link:FindFirstChild("Icon")
-        if linkIcon and linkIcon:IsA("Decal") then addIcon(linkIcons, linkIcon.Texture) end
-    end)
-    local generic = {buff=true,buffs=true,item=true,ability=true,token=true,collectible=true,unknown=true}
-    local identityKeys = {debugname=true,debugtype=true,debugitemtype=true,debugitemcategory=true,
-        abilityname=true,ability=true,buff=true,buffname=true,tokentype=true,tokenname=true,
-        collectibletype=true,collectiblename=true,itemtype=true,itemcategory=true,category=true,type=true}
-    local sourceKeys = {debugsource=true,source=true,visiblesource=true,abilitysource=true}
-    local function classify(value)
-        local n = normalized(value)
-        if n == "" or generic[n] or n:match("^collectible%d+$") or n:match("^token%d+$") or n:match("^%d+$") then return nil end
-        if n == "tokenlink" or n == "tokenlinktoken" or n == "tokenlinkability" then return "Link" end
-        -- Accept the exact ability names, including UI prefixes/suffixes and + variants.
-        for _, prefix in ipairs({"beeability", "collectible", "ability", "buff", "token"}) do
-            if n:sub(1,#prefix) == prefix then n=n:sub(#prefix+1); break end
-        end
-        n = n:gsub("token$", ""):gsub("buff$", ""):gsub("ability$", ""):gsub("plus$", "")
-        if n == "honey" or n == "honeygift" then return "Honey" end
-        if n == "haste" then return "Haste" end
-        if n == "redboost" then return "RedBoost" end
-        if n == "redbomb" then return "RedBomb" end
-        if n == "tokenlink" then return "Link" end
-        return "Other"
-    end
-    local function sameColor(a,b)
-        return a and b and math.abs(a.R-b.R)<0.04 and math.abs(a.G-b.G)<0.04 and math.abs(a.B-b.B)<0.04
-    end
-    return function(record)
-        local part = record.part
-        local isOther, isLink, isHoney, isHaste = false,false,false,false
-        local isRedBoost, isRedBomb = false,false
-        local function read(value, isSource)
-            local kind = classify(value)
-            if kind == "Honey" then isHoney=true
-            elseif kind == "Haste" then isHaste=true
-            elseif kind == "RedBoost" then isRedBoost=true
-            elseif kind == "RedBomb" then isRedBomb=true
-            elseif kind == "Link" then isLink=true
-            elseif kind == "Other" and not isSource then isOther=true end
-        end
-        read(record.name, part:GetAttribute("DebugName") == nil and record.name == part.Name)
-        read(part.Name, true)
-        for key, value in pairs(part:GetAttributes()) do
-            local n = normalized(key)
-            if identityKeys[n] then read(value, false)
-            elseif sourceKeys[n] then read(value, true) end
-        end
-        local icons = {}
-        for _, child in ipairs(part:GetDescendants()) do
-            if child:IsA("Decal") or child:IsA("Texture") then
-                local key = textureKey(child.Texture)
-                if key then icons[key]=true end
-            elseif child:IsA("StringValue") then
-                local n = normalized(child.Name)
-                if identityKeys[n] or n == "name" then read(child.Value,false)
-                elseif sourceKeys[n] then read(child.Value,true) end
-            end
-        end
-        -- Explicit link identity wins; link visuals remain independently prioritized.
-        for icon in pairs(icons) do if linkIcons[icon] then isLink=true end end
-        record.isLink = isLink
-        if isLink then return false, "Token Link" end
-        if isHoney then return true, "Honey metadata" end
-        if isHaste then return true, "Haste metadata" end
-        if isRedBoost then return true, "Red Boost metadata" end
-        if isRedBomb then return true, "Red Bomb metadata" end
-        for icon in pairs(icons) do
-            if honeyIcons[icon] then return true, "Honey icon" end
-            if redBoostIcons[icon] then return true, "Red Boost icon" end
-            if bombIcons[icon] and sameColor(part.Color, redBombColor) then
-                return true, "Red Bomb icon/color"
-            end
-            if hasteIcons[icon] and not isOther then return true, "Haste icon" end
-        end
-        -- A shared icon alone is insufficient: e.g. Focus and Rage may use it too.
-        if not isOther then
-            for _, sig in ipairs(sharedHaste) do
-                if icons[sig.icon] and sameColor(part.Color, sig.color) then
-                    return true, "Haste icon/color"
-                end
-            end
-        end
-        return false, "Eligible"
-    end
-end)()
-local function ignoredToken(record, now)
-    return record.excluded == true or now < (record.retryAt or 0)
-end
-local function refreshTokens()
-    local now = os.clock()
-    if now >= nextFolderScan then
-        discoverTokenFolders()
-        nextFolderScan = now + 15
-    end
-    local seen = {}
-    local function consider(part, trustedFolder)
-        if seen[part] or not isToken(part, trustedFolder) then return end
-        seen[part] = true
-        local id = tokenId(part)
-        local record = tokenRecords[part]
-        if record and (record.id ~= id or record.parent ~= part.Parent) then
-            removeRecord(part)
-            record = nil
-        end
-        if not record then
-            record = {part=part, parent=part.Parent, id=id, origin=part.Position,
-                name=tostring(part:GetAttribute("DebugName") or part.Name), retryAt=0}
-            tokenRecords[part] = record
-        end
-        record.name = tostring(part:GetAttribute("DebugName") or part.Name)
-        record.excluded, record.exclusionReason = isExcludedToken(record)
-        if part.Position.Y - record.origin.Y > 0.65 then record.retired = true end
-        if espEnabled and not ignoredToken(record, now) and tokenVisualPresent(record) then
-            ensureBox(record)
-        else
-            removeBox(record)
-        end
-    end
-    for folder in pairs(tokenFolders) do
-        if folder:IsDescendantOf(workspace) then
-            for _, part in ipairs(folder:GetDescendants()) do consider(part, true) end
-        end
-    end
-    for part in pairs(fallbackCandidates) do consider(part, false) end
-    local total, fieldCount, excludedCount = 0, 0, 0
-    local zone = selectedField and getField(selectedField)
-    for part, record in pairs(tokenRecords) do
-        if not tokenVisualPresent(record) then
-            removeRecord(part)
-        elseif liveToken(record) and record.excluded then
-            excludedCount = excludedCount + 1
-        elseif liveToken(record) and not ignoredToken(record, now) then
-            total = total + 1
-            if zone and inField(zone, record.origin) then fieldCount = fieldCount + 1 end
-        end
-    end
-    local bubbles = refreshBubbles(zone)
-    tokenScanLabel.Text = string.format("Tokens: %d | Field: %d | Bubbles: %d", total, fieldCount, bubbles)
-    local label = farmRight:FindFirstChild("BTH_FilterCount", true)
-    if label then label.Text = string.format("Excluded: %d | F8: Debug", excludedCount) end
-end
--- Optional snapshot only: F8 prints a compact report without changing game state.
-connect(UIS.InputBegan, function(input, processed)
-    if processed or input.KeyCode ~= Enum.KeyCode.F8 then return end
-    pcall(refreshTokens)
-    local seen, count = {}, 0
-    print("[BTH] Token filter snapshot (visible tokens)")
-    for _, record in pairs(tokenRecords) do
-        if tokenVisualPresent(record) then
-            local part = record.part
-            local fields, images = {}, {}
-            for key,value in pairs(part:GetAttributes()) do
-                local n = key:lower()
-                if not n:find("id",1,true) and (type(value)=="string" or type(value)=="boolean") then
-                    fields[#fields+1] = key .. "=" .. tostring(value):sub(1,100)
-                end
-            end
-            for _, child in ipairs(part:GetDescendants()) do
-                if child:IsA("Decal") or child:IsA("Texture") then images[#images+1] = child.Texture end
-            end
-            table.sort(fields); table.sort(images)
-            local color = part.Color
-            local signature = string.format("%s | %s | RGB %d,%d,%d | %s | %s", tostring(record.name):sub(1,100),
-                tostring(record.exclusionReason), math.floor(color.R*255+0.5), math.floor(color.G*255+0.5),
-                math.floor(color.B*255+0.5), table.concat(fields, ";"), table.concat(images, ";"))
-            if not seen[signature] and count < 40 then
-                seen[signature] = true; count = count + 1; print("[BTH] " .. signature)
-            end
-        end
-    end
-    print("[BTH] Snapshot finished: " .. count .. " unique signatures")
-end)
-local setESP, requestESP = makeToggle(farmLeft, "Token ESP", 6, function(value)
-    espEnabled = value
-    if not value then
-        for _, record in pairs(tokenRecords) do removeBox(record) end
-    end
-end)
-setESP(true)
 -- Optional consumable use: independent from Enable All to avoid accidental spending.
 do
     local enabled = false
@@ -1431,7 +1085,7 @@ do
     end
     local payload = buffer.fromstring("BSRP\001\003\000\004\b\000\000\000Gumdrops\004\b\000\000\000Gumdrops\001")
     local _, requestGumdrops
-    _, requestGumdrops = makeToggle(farmLeft, "Auto Gumdrops", 7, function(value)
+    _, requestGumdrops = makeToggle(farmLeft, "Auto Gumdrops", 6, function(value)
         enabled = value
         if value then nextUse = os.clock() end
     end)
@@ -1464,51 +1118,37 @@ do
         end
     end)
 end
--- One lightweight scan shared by targeting and ESP; no separate full scans per pickup.
+-- Scan only bubble containers while farming, not collectible tokens.
 task.spawn(function()
     while gui.Parent do
-        if espEnabled or State.farm then
-            local ok, err = pcall(refreshTokens)
+        if State.farm and State.phase == "Farming" then
+            local ok, err = pcall(function()
+                local now = os.clock()
+                if now >= nextFolderScan then
+                    discoverBubbleFolders()
+                    nextFolderScan = now + 15
+                end
+                local zone = selectedField and getField(selectedField)
+                local count = refreshBubbles(zone)
+                bubbleScanLabel.Text = string.format("Bubbles in field: %d", count)
+            end)
             if not ok then
-                tokenScanLabel.Text = "Detection error: " .. tostring(err):sub(1, 55)
-                warn("[BTH] Token refresh:", err)
+                bubbleScanLabel.Text = "Bubble detection error"
+                warn("[BTH] Bubble refresh:", err)
             end
+        else
+            bubbleScanLabel.Text = "Bubbles: --"
         end
         task.wait(0.15)
-    end
-end)
-connect(RunService.RenderStepped, function()
-    for part, record in pairs(tokenRecords) do
-        if not tokenVisualPresent(record) then
-            removeRecord(part)
-        else
-            if part.Position.Y - record.origin.Y > 0.65 then record.retired = true end
-            if record.proxy then
-                record.proxy.CFrame = part.CFrame
-                record.proxy.Size = part.Size + Vector3.new(0.15, 0.15, 0.15)
-            end
-        end
     end
 end)
 local function horizontalDistance(a, b)
     local d = a - b
     return Vector3.new(d.X, 0, d.Z).Magnitude
 end
-local function eligibleToken(record, zone, root)
-    return liveToken(record) and not ignoredToken(record, os.clock()) and inField(zone, record.origin)
-        and math.abs(record.origin.Y - root.Position.Y) <= 8
-end
-local function eligibleTarget(record, zone, root)
-    if record.kind == "bubble" then
-        return bubblePresent(record) and inField(zone, record.origin)
-            and math.abs(record.origin.Y - root.Position.Y) <= 18
-    end
-    return eligibleToken(record, zone, root)
-end
-local function tokenPriority(record)
-    if record.kind == "bubble" then return 1 end
-    if record.isLink or record.name:lower():gsub("[^%w]", "") == "tokenlink" then return 2 end
-    return 1
+local function eligibleBubble(record, zone, root)
+    return bubblePresent(record) and inField(zone, record.origin)
+        and math.abs(record.origin.Y - root.Position.Y) <= 18
 end
 -- FlowerRegistry generates FP<zoneID>-<x>-<z> parts at 4-stud intervals.
 -- A full flower is 2.5 studs tall; depletion scales its height down to 0.05.
@@ -1600,13 +1240,13 @@ end
 local function fallbackIdle(zone, root, now)
     if idlePatch.fallback then
         if horizontalDistance(root.Position, idlePatch.fallback) > 1.5 and now < idlePatch.deadline then
-            tokenGoal = idlePatch.fallback
+            movementGoal = idlePatch.fallback
             return
         end
         idlePatch.fallback = nil
         idlePatch.moveAt = now + 5
     end
-    tokenGoal = nil
+    movementGoal = nil
     if now < idlePatch.moveAt then return end
     local half = zone.Size * 0.5
     local circle = zone:FindFirstChild("Circle", true)
@@ -1624,7 +1264,7 @@ local function fallbackIdle(zone, root, now)
     if best and bestDistance > 3 then
         idlePatch.fallback = best
         idlePatch.deadline = now + 12
-        tokenGoal = best
+        movementGoal = best
     else
         idlePatch.moveAt = now + 2
     end
@@ -1858,10 +1498,10 @@ do
         end
         if target then
             if horizontalDistance(root.Position,target.part.Position)>1.5 then
-                if now<idlePatch.deadline then tokenGoal=target.part.Position; return "Moving to fresh patch" end
+                if now<idlePatch.deadline then movementGoal=target.part.Position; return "Moving to fresh patch" end
                 clearIdlePatch()
             else
-                tokenGoal=nil
+                movementGoal=nil
                 -- Align to the same cardinal direction used to evaluate this stamp.
                 if directionIndex(root)~=idlePatch.facing then
                     root.CFrame=CFrame.lookAt(root.Position,root.Position+directions[idlePatch.facing])
@@ -1874,13 +1514,13 @@ do
                 fallbackIdle(zone,root,now)
                 return "Roaming (low flower fill)"
             end
-            tokenGoal=nil; return "Checking flowers"
+            movementGoal=nil; return "Checking flowers"
         end
         idlePatch.checkAt=now+0.6
         local best,bestFace,bestScore=nil,nil,-math.huge
         local facing=directionIndex(root)
         local nearest=nearestFlower(zone,root.Position)
-        -- Stay at a valid current position, including after a token pickup.
+        -- Stay at a valid current position, including after popping a bubble.
         local currentScore=nearest and scorePatch(zone,nearest,patterns[facing])
         if currentScore and currentScore>=GOOD_FILL then
             best,bestFace=nearest,facing
@@ -1921,298 +1561,105 @@ do
         local humanoid=root.Parent:FindFirstChildOfClass("Humanoid")
         local speed=humanoid and math.max(humanoid.WalkSpeed,4) or 16
         idlePatch.deadline=now+math.clamp(distance/speed*2+2,3,20)
-        if distance>1.5 then tokenGoal=best.part.Position; return "Moving to fresh patch" end
-        tokenGoal=nil
+        if distance>1.5 then movementGoal=best.part.Position; return "Moving to fresh patch" end
+        movementGoal=nil
         if directionIndex(root)~=bestFace then root.CFrame=CFrame.lookAt(root.Position,root.Position+directions[bestFace]) end
         return "Digging fresh patch"
     end
 end
--- Called only from the existing farm controller; native walking/pickup,
--- no touch simulation and no additional server calls.
--- A failed pickup must not keep the farmer orbiting long-lived mob loot.
--- Keep the record for its retry/lifetime state, but hide ignored token ESP.
-local function deferFailedPickup(record, now)
-    pendingPickups[record] = nil
+-- Bubble movement uses natural proximity pickup. Skip stale visuals and
+-- preserve the existing anti-stuck and frame-level arrival behavior.
+local BUBBLE_ARRIVAL_RADIUS = 4.0
+local function deferFailedBubble(record, now)
+    pendingBubbles[record] = nil
     record.failures = (record.failures or 0) + 1
     record.retryAt = record.failures >= 2 and math.huge or now + 12
-    removeBox(record)
-    if tokenTarget and tokenTarget.record == record then resetTokenTarget() end
+    if bubbleTarget and bubbleTarget.record == record then resetBubbleTarget() end
 end
--- Exported native pickup radii are normally 4 studs for tokens and 8 for
--- bubbles. Use smaller arrival radii to leave room for replication latency.
-local function pickupArrivalRadius(record)
-    return record.kind == "bubble" and 4.0 or 2.0
-end
-local function bestPickup(zone,root,now)
-    local best,bestDistance,bestPriority=nil,math.huge,-1
-    local function consider(record)
-        if pendingPickups[record] or now < (record.retryAt or 0) or not eligibleTarget(record,zone,root) then return end
-        local distance=horizontalDistance(root.Position,record.origin)
-        -- Nearby objects are already in natural pickup range; consider them
-        -- passed together instead of assigning each its own stopping point.
-        if distance <= pickupArrivalRadius(record) then
-            pendingPickups[record] = now + 1.4
-            return
-        end
-        local priority=tokenPriority(record)
-        if priority>bestPriority or (priority==bestPriority and distance<bestDistance) then
-            best,bestDistance,bestPriority=record,distance,priority
-        end
-    end
-    for _,record in pairs(tokenRecords) do consider(record) end
-    for _,record in pairs(bubbleRecords) do consider(record) end
-    return best,bestDistance,bestPriority
-end
-local function shouldSwitchPickup(currentPriority,currentDistance,newPriority,newDistance)
-    if newPriority>currentPriority then return true end
-    return newPriority==currentPriority
-        and currentDistance-newDistance>=5 and newDistance<=currentDistance*0.6
-end
-local function collectStep(zone, root, pickupOnly)
-    local now = os.clock()
-    -- Do not stop to wait for the server/visual to acknowledge a pickup.
-    -- Preserve anti-stuck behavior for genuinely uncollected objects.
-    for record, expires in pairs(pendingPickups) do
-        local present
-        if record.kind == "bubble" then present = bubblePresent(record)
-        else present = liveToken(record) and not record.excluded end
-        if not present then
-            pendingPickups[record] = nil
-        elseif now >= expires then
-            deferFailedPickup(record, now)
-        end
-    end
-    if tokenTarget then
-        local r = tokenTarget.record
-        if not eligibleTarget(r, zone, root) then
-            resetTokenTarget()
-        else
-            local distance = horizontalDistance(root.Position, r.origin)
-            if distance <= pickupArrivalRadius(r) then
-                pendingPickups[r] = now + 1.4
-                resetTokenTarget()
-            elseif now >= tokenTarget.deadline then
-                deferFailedPickup(r, now)
-            elseif distance <= tokenTarget.bestDistance - 0.6 then
-                tokenTarget.bestDistance = distance
-                tokenTarget.progressAt = now
-            elseif now - tokenTarget.progressAt >= 2 then
-                deferFailedPickup(r, now)
+local function bestBubble(zone, root, now)
+    local best, bestDistance = nil, math.huge
+    for _, record in pairs(bubbleRecords) do
+        if not pendingBubbles[record] and now >= (record.retryAt or 0) and eligibleBubble(record, zone, root) then
+            local distance = horizontalDistance(root.Position, record.origin)
+            if distance <= BUBBLE_ARRIVAL_RADIUS then
+                pendingBubbles[record] = now + 1.4
+            elseif distance < bestDistance then
+                best, bestDistance = record, distance
             end
         end
     end
-    local best,bestDistance,bestPriority=bestPickup(zone,root,now)
-    if tokenTarget and best and best~=tokenTarget.record then
-        local current=tokenTarget.record
-        local distance=horizontalDistance(root.Position,current.origin)
-        if shouldSwitchPickup(tokenPriority(current),distance,bestPriority,bestDistance) then
-            resetTokenTarget()
+    return best, bestDistance
+end
+local function collectBubbleStep(zone, root, bubbleOnly)
+    local now = os.clock()
+    for record, expires in pairs(pendingBubbles) do
+        if not bubblePresent(record) then
+            pendingBubbles[record] = nil
+        elseif now >= expires then
+            deferFailedBubble(record, now)
         end
     end
-    if tokenTarget then
-        tokenGoal = tokenTarget.record.origin
+    if bubbleTarget then
+        local r = bubbleTarget.record
+        if not eligibleBubble(r, zone, root) then
+            resetBubbleTarget()
+        else
+            local distance = horizontalDistance(root.Position, r.origin)
+            if distance <= BUBBLE_ARRIVAL_RADIUS then
+                pendingBubbles[r] = now + 1.4
+                resetBubbleTarget()
+            elseif now >= bubbleTarget.deadline then
+                deferFailedBubble(r, now)
+            elseif distance <= bubbleTarget.bestDistance - 0.6 then
+                bubbleTarget.bestDistance = distance
+                bubbleTarget.progressAt = now
+            elseif now - bubbleTarget.progressAt >= 2 then
+                deferFailedBubble(r, now)
+            end
+        end
+    end
+    local best, bestDistance = bestBubble(zone, root, now)
+    if bubbleTarget and best and best ~= bubbleTarget.record then
+        local distance = horizontalDistance(root.Position, bubbleTarget.record.origin)
+        if distance - bestDistance >= 5 and bestDistance <= distance * 0.6 then
+            resetBubbleTarget()
+        end
+    end
+    if bubbleTarget then
+        movementGoal = bubbleTarget.record.origin
         return
     end
     if best then
         clearIdlePatch()
         local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
         local speed = humanoid and math.max(humanoid.WalkSpeed, 4) or 16
-        tokenTarget = {record=best, zone=zone, deadline=now + math.clamp(bestDistance / speed * 2 + 2, 3, 20),
+        bubbleTarget = {record=best, zone=zone, deadline=now + math.clamp(bestDistance / speed * 2 + 2, 3, 20),
             bestDistance=bestDistance, progressAt=now}
-        tokenGoal = best.origin
-        tokenStatus.Text = best.kind == "bubble" and "Target: Bubble" or ("Token: " .. best.name)
-    elseif not pickupOnly then
+        movementGoal = best.origin
+        targetStatus.Text = "Target: " .. best.name
+    elseif not bubbleOnly then
         local activity = idleStep(zone, root, now)
-        tokenStatus.Text = "Patch: " .. activity
+        targetStatus.Text = "Patch: " .. activity
     end
 end
--- Honey Mark priority: read native mark events; never create conversion links.
--- MarkConversionLinks deducts pollen as soon as a link starts, and finishes
--- that link even after leaving the zone. Release movement once the bag drops.
-local honeyMarks = {}
-do
-    local marks, target, markToken = {}, nil, nil
-    local function clear()
-        if target or markToken then
-            target, markToken = nil, nil
-            resetTokenTarget()
-        end
-    end
-    honeyMarks.clear = clear
-    local function isMarkToken(record)
-        local name = tostring(record.name or ""):lower():gsub("[^%w]", "")
-        return name == "honeymark" or name == "honeymarkplus"
-    end
-    function honeyMarks.checkTokenArrival(root)
-        if markToken and not markToken.arrived then
-            local record = markToken.record
-            if not liveToken(record) or horizontalDistance(root.Position, record.origin) <= pickupArrivalRadius(record) then
-                markToken.arrived = os.clock()
-                tokenGoal = nil
-            end
-        end
-    end
-    local function tokenStep(zone, root, now)
-        if markToken then
-            local record = markToken.record
-            local distance = horizontalDistance(root.Position, record.origin)
-            -- Give the native pickup and MarkSpawn events time to arrive, even
-            -- if the bag is already full. Never invoke the pickup ourselves.
-            if not liveToken(record) or distance <= pickupArrivalRadius(record) then
-                markToken.arrived = markToken.arrived or now
-            end
-            if markToken.arrived then
-                tokenGoal = nil
-                if now - markToken.arrived < 1.4 then
-                    tokenStatus.Text = "Priority: waiting for Honey Mark"
-                    return true
-                end
-            elseif eligibleToken(record, zone, root) then
-                if distance < markToken.best - 0.5 then
-                    markToken.best, markToken.progress = distance, now
-                end
-                if now < markToken.deadline and now - markToken.progress < 2.5 then
-                    tokenGoal = record.origin
-                    tokenStatus.Text = "Priority: " .. record.name .. " token"
-                    return true
-                end
-            end
-            if liveToken(record) then deferFailedPickup(record, now) end
-            markToken = nil
-            resetTokenTarget()
-        end
-        local best, bestDist
-        for _, record in pairs(tokenRecords) do
-            if isMarkToken(record) and eligibleToken(record, zone, root) then
-                local distance = horizontalDistance(root.Position, record.origin)
-                if not bestDist or distance < bestDist then best, bestDist = record, distance end
-            end
-        end
-        if not best then return false end
-        resetTokenTarget()
-        clearIdlePatch()
-        pendingPickups[best] = nil
-        local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
-        local speed = humanoid and math.max(4, humanoid.WalkSpeed) or 16
-        markToken = {record=best, best=bestDist, progress=now,
-            deadline=now + math.clamp(bestDist/speed*2+2, 3, 20)}
-        if bestDist <= pickupArrivalRadius(best) then
-            markToken.arrived = now
-            tokenStatus.Text = "Priority: waiting for Honey Mark"
-        else
-            tokenGoal = best.origin
-            tokenStatus.Text = "Priority: " .. best.name .. " token"
-        end
-        return true
-    end
-    local function valid(mark, zone, now)
-        return mark and marks[mark.id] == mark and now < mark.expires
-            and now >= (mark.retryAt or 0) and inField(zone, mark.pos)
-    end
-    function honeyMarks.step(zone, root, pollen, capacity)
-        local now = os.clock()
-        if not pollen or not capacity or capacity <= 0 or pollen / capacity <= 0.5
-            or not inField(zone, root.Position) then
-            clear()
-            return false
-        end
-        if target and not valid(target.mark, zone, now) then clear() end
-        if target then
-            local mark = target.mark
-            local distance = horizontalDistance(root.Position, mark.pos)
-            if distance < math.max(0.5, mark.radius - 1) then
-                target.entered = target.entered or now
-            end
-            if distance < target.best - 0.5 then
-                target.best, target.progress = distance, now
-            end
-            -- Do not camp an unproductive mark or prevent a full bag return.
-            if (target.entered and now - target.entered >= 1.0)
-                or now - target.progress >= 2.5 or now >= target.deadline then
-                mark.retryAt = now + 4
-                clear()
-            end
-        end
-        if not target then
-            local best, bestDist
-            for id, mark in pairs(marks) do
-                if now >= mark.expires then
-                    marks[id] = nil
-                elseif valid(mark, zone, now) then
-                    local dist = horizontalDistance(root.Position, mark.pos)
-                    if not bestDist or dist < bestDist then best, bestDist = mark, dist end
-                end
-            end
-            if not best then return tokenStep(zone, root, now) end
-            -- An existing physical mark always preempts a mark token.
-            markToken = nil
-            resetTokenTarget()
-            clearIdlePatch()
-            local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
-            local speed = humanoid and math.max(4, humanoid.WalkSpeed) or 16
-            target = {mark=best, best=bestDist, progress=now,
-                deadline=now + math.clamp(bestDist/speed*2+2, 3, 20)}
-        end
-        tokenGoal = target.mark.pos
-        tokenStatus.Text = "Priority: " .. target.mark.name
-        return true
-    end
-    -- These are ordinary server-to-client events. Decode using the native
-    -- codec so packed and unpacked payloads both work. All connections use
-    -- the hub cleanup registry; no replacement of the game's own listeners.
-    task.spawn(function()
-        local network = remote.Parent.Parent
-        local codecModule = network:FindFirstChild("RemotePayloadCodec")
-        local ok, codec = pcall(require, codecModule)
-        if not ok or type(codec) ~= "table" or type(codec.UnpackArgs) ~= "function" then
-            warn("[BTH] Honey Mark priority: native codec unavailable")
-            return
-        end
-        local handlers = {
-            MarkSpawn = function(id, pos, radius, dur, name, owner, shared)
-                if (name ~= "Honey Mark" and name ~= "Honey Mark+")
-                    or (tonumber(owner) ~= Player.UserId and shared ~= true)
-                    or typeof(pos) ~= "Vector3" or id == nil then return end
-                radius, dur = tonumber(radius), tonumber(dur)
-                if not radius or radius <= 0 or not dur or dur <= 0 then return end
-                marks[id] = {id=id, pos=pos, radius=radius, name=name, expires=os.clock()+dur}
-            end,
-            MarkExtend = function(id, duration)
-                if marks[id] and tonumber(duration) then marks[id].expires = os.clock()+math.max(0, tonumber(duration)) end
-            end,
-            MarkDestroy = function(id) marks[id] = nil end,
-        }
-        for name, handler in pairs(handlers) do
-            if not gui.Parent then return end
-            local ev = remote.Parent:FindFirstChild(name)
-            if ev and ev:IsA("RemoteEvent") then
-                connect(ev.OnClientEvent, function(...)
-                    local success, args = pcall(codec.UnpackArgs, ...)
-                    if success and type(args) == "table" then handler(table.unpack(args, 1, args.n or #args)) end
-                end)
-            elseif name == "MarkSpawn" then
-                warn("[BTH] Honey Mark priority: MarkSpawn unavailable")
-            end
-        end
-    end)
-end
-local function cleanupTokens()
-    table.clear(pendingPickups)
-    resetTokenTarget()
+local function cleanupBubbles()
+    table.clear(pendingBubbles)
+    resetBubbleTarget()
     clearIdlePatch()
     table.clear(idlePatch.flowers)
     table.clear(idlePatch.grid)
-    idlePatch.fullScanParts=nil
-    for part in pairs(tokenRecords) do removeRecord(part) end
+    idlePatch.fullScanParts = nil
     table.clear(bubbleRecords)
-    table.clear(tokenFolders)
     table.clear(bubbleFolders)
-    table.clear(fallbackCandidates)
-    if espFolder.Parent then espFolder:Destroy() end
 end
 
 local function farmStatus(phase, message)
-    if phase ~= "Farming" then honeyMarks.clear(); table.clear(pendingPickups); resetTokenTarget(); clearIdlePatch() end
+    if phase ~= "Farming" then
+        table.clear(pendingBubbles)
+        table.clear(bubbleRecords)
+        resetBubbleTarget()
+        clearIdlePatch()
+    end
     State.phase = phase
     phaseLabel.Text = "Phase: " .. phase
     modeLabel.Text = "Mode: " .. phase
@@ -2250,15 +1697,14 @@ local function lockMovement()
                     if root then
                         -- Check pickup arrival every rendered frame, not just every
                         -- 0.15s farm tick (9 studs at a WalkSpeed of 60).
-                        honeyMarks.checkTokenArrival(root)
-                        local target = tokenTarget
+                        local target = bubbleTarget
                         if target and inField(target.zone, root.Position) and
-                            (horizontalDistance(root.Position,target.record.origin) <= pickupArrivalRadius(target.record)
-                            or not eligibleTarget(target.record,target.zone,root)) then
-                            collectStep(target.zone, root, true)
+                            (horizontalDistance(root.Position,target.record.origin) <= BUBBLE_ARRIVAL_RADIUS
+                            or not eligibleBubble(target.record,target.zone,root)) then
+                            collectBubbleStep(target.zone, root, true)
                         end
-                        if tokenGoal then
-                            local offset = tokenGoal - root.Position
+                        if movementGoal then
+                            local offset = movementGoal - root.Position
                             local horizontal = Vector3.new(offset.X, 0, offset.Z)
                             if horizontal.Magnitude > 1.25 then direction = horizontal.Unit end
                         end
@@ -2277,9 +1723,8 @@ end
 local function finishFarm(ticket, message)
     if farmGeneration ~= ticket or not gui.Parent then return end
     State.farm = false
-    honeyMarks.clear()
-    table.clear(pendingPickups)
-    resetTokenTarget()
+    table.clear(pendingBubbles)
+    resetBubbleTarget()
     clearIdlePatch()
     cancelConversionWorker()
     unlockMovement()
@@ -2393,8 +1838,7 @@ end
 
 setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value)
     farmGeneration += 1
-    honeyMarks.clear()
-    resetTokenTarget()
+    resetBubbleTarget()
     clearIdlePatch()
     cancelConversionWorker()
     local ticket = farmGeneration
@@ -2472,11 +1916,6 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                 statsMissingAt = statsMissingAt or os.clock()
                                 if os.clock() - statsMissingAt > 12 then error("Backpack stats unavailable") end
                                 task.wait(0.25)
-                            elseif honeyMarks.step(zone, root, current, capacity) then
-                                statsMissingAt = nil
-                                if digError then error("Auto Dig: " .. digError) end
-                                farmStatus("Farming", "Honey Mark priority - field conversion")
-                                task.wait(0.15)
                             elseif current >= capacity then
                                 statsMissingAt = nil
                                 farmStatus("Returning", "Backpack full - returning to hive")
@@ -2608,7 +2047,7 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                 if not active() then return end
                                 if digError then error("Auto Dig: " .. digError) end
                                 farmStatus("Farming", "Farming " .. name)
-                                collectStep(zone, liveRoot() or root)
+                                collectBubbleStep(zone, liveRoot() or root)
                                 task.wait(0.15)
                             end
                         end
@@ -2629,7 +2068,7 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                 if not enabled() then return end
                 lifeRoot = nil
                 cancelConversionWorker()
-                resetTokenTarget()
+                resetBubbleTarget()
                 clearIdlePatch()
                 digError = nil
                 farmStatus("Respawning", "Character lost - waiting for respawn")
@@ -2666,7 +2105,7 @@ create("Frame", {
     Parent = farmLeft
 })
 local function allEnabled()
-    return State.dig and State.farm and espEnabled
+    return State.dig and State.farm
 end
 refreshMaster = function()
     if not masterButton.Parent then return end
@@ -2681,7 +2120,6 @@ connect(masterButton.MouseButton1Click, function()
         -- Disable digging first so it cannot swing outside of farm mode.
         requestDig(false)
         requestFarm(false)
-        requestESP(false)
     else
         -- Do not partially start farming if its prerequisites are missing.
         if not State.farm and (teleportBusy or not selectedField or not getField(selectedField)) then
@@ -2695,7 +2133,6 @@ connect(masterButton.MouseButton1Click, function()
         -- preserve the original feature states and the farm error message.
         if State.farm then
             requestDig(true)
-            requestESP(true)
         end
     end
     refreshMaster()
@@ -3750,10 +3187,10 @@ gui.Destroying:Connect(function()
     farmGeneration += 1
     cancelConversionWorker()
     unlockMovement()
-    cleanupTokens()
+    cleanupBubbles()
     for _, c in ipairs(optionConnections) do c:Disconnect() end
     if animationTween then animationTween:Cancel() end
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.12] Successfully loaded!")
+print("[BTH Hub v1.6.13] Successfully loaded!")
