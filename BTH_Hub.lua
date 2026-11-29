@@ -1,4 +1,4 @@
--- BTH Hub v1.6.22
+-- BTH Hub v1.6.23
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.22", 5)
+infoRow(homePanel, "BTH Hub v1.6.23", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -1067,62 +1067,6 @@ local function refreshBubbles(zone)
         if not seen[part] or not bubblePresent(record) then bubbleRecords[part] = nil end
     end
     return count
-end
--- Optional consumable use: independent from Enable All to avoid accidental spending.
-do
-    local enabled = false
-    local nextUse = 0
-    local interval = 4
-    -- Field-only use: pause during farm travel/conversion, or outside any field in manual mode.
-    local function gumdropsAllowed()
-        local root = liveRoot()
-        if not root then return false end
-        if State.farm then
-            if State.phase ~= "Farming" then return false end
-            local zone = selectedField and getField(selectedField)
-            return inField(zone, root.Position)
-        end
-        local folder = fieldFolder()
-        if not folder then return false end
-        for _, zone in ipairs(folder:GetChildren()) do
-            if zone:IsA("BasePart") and inField(zone, root.Position) then return true end
-        end
-        return false
-    end
-    local payload = buffer.fromstring("BSRP\001\003\000\004\b\000\000\000Gumdrops\004\b\000\000\000Gumdrops\001")
-    local _, requestGumdrops
-    _, requestGumdrops = makeToggle(farmLeft, "Auto Gumdrops", 6, function(value)
-        enabled = value
-        if value then nextUse = os.clock() end
-    end)
-    connect(RunService.Heartbeat, function()
-        if not enabled or not gui.Parent then return end
-        local now = os.clock()
-        if now < nextUse then return end
-        if not gumdropsAllowed() then
-            -- Recheck soon on return to the field, without accumulating missed uses.
-            nextUse = now + 0.25
-            return
-        end
-        -- Schedule from the actual attempt, with no catch-up bursts after lag.
-        nextUse = now + interval
-        local events = remote.Parent
-        local activeCommand = events and events:FindFirstChild("PlayerActivesCommand")
-        if not activeCommand then
-            requestGumdrops(false)
-            warn("[BTH] Auto Gumdrops: PlayerActivesCommand unavailable")
-            setStatus("Auto Gumdrops error: command unavailable")
-            return
-        end
-        local ok, err = pcall(function()
-            activeCommand:FireServer(payload)
-        end)
-        if not ok then
-            requestGumdrops(false)
-            warn("[BTH] Auto Gumdrops:", err)
-            setStatus("Auto Gumdrops send error")
-        end
-    end)
 end
 -- Scan only bubble containers while farming, not collectible tokens.
 task.spawn(function()
@@ -3351,4 +3295,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.22] Successfully loaded!")
+print("[BTH Hub v1.6.23] Successfully loaded!")
