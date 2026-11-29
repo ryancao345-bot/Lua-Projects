@@ -1,4 +1,4 @@
--- BTH Hub v1.5.17
+-- BTH Hub v1.6.1
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.17", 5)
+infoRow(homePanel, "BTH Hub v1.6.1", 5)
 -- Independent anti-idle control. Never disable the game's own event connections.
 do
     local enabled, busy = false, false
@@ -1328,7 +1328,23 @@ setESP(true)
 do
     local enabled = false
     local nextUse = 0
-    local interval = 3
+    local interval = 4
+    -- Field-only use: pause during farm travel/conversion, or outside any field in manual mode.
+    local function gumdropsAllowed()
+        local root = liveRoot()
+        if not root then return false end
+        if State.farm then
+            if State.phase ~= "Farming" then return false end
+            local zone = selectedField and getField(selectedField)
+            return inField(zone, root.Position)
+        end
+        local folder = fieldFolder()
+        if not folder then return false end
+        for _, zone in ipairs(folder:GetChildren()) do
+            if zone:IsA("BasePart") and inField(zone, root.Position) then return true end
+        end
+        return false
+    end
     local payload = buffer.fromstring("BSRP\001\003\000\004\b\000\000\000Gumdrops\004\b\000\000\000Gumdrops\001")
     local _, requestGumdrops
     _, requestGumdrops = makeToggle(farmLeft, "Auto Gumdrops", 7, function(value)
@@ -1339,11 +1355,13 @@ do
         if not enabled or not gui.Parent then return end
         local now = os.clock()
         if now < nextUse then return end
+        if not gumdropsAllowed() then
+            -- Recheck soon on return to the field, without accumulating missed uses.
+            nextUse = now + 0.25
+            return
+        end
         -- Schedule from the actual attempt, with no catch-up bursts after lag.
         nextUse = now + interval
-        local character = Player.Character
-        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-        if not humanoid or humanoid.Health <= 0 then return end
         local events = remote.Parent
         local activeCommand = events and events:FindFirstChild("PlayerActivesCommand")
         if not activeCommand then
@@ -2928,6 +2946,223 @@ do
 end
 
 
+-- Read-only Vicious Bee tracker. Sources: ViciousBeeManager, MonsterTypes,
+-- MonsterManager, MonsterGui and the two Vicious Bee monster definitions.
+do
+    local page = addTab("Vicious Bee", 5)
+    local panel = makePanel(page)
+    local status = heading(panel, "VICIOUS BEE  |  Initial scan...", 0)
+    local note = create("TextLabel", {
+        LayoutOrder=1, Size=UDim2.new(1,0,0,30), BackgroundTransparency=1,
+        Text="Live visible encounters only. Stinger rewards exclude the possible +5 daily bonus.",
+        TextColor3=THEME.Muted, TextSize=11, Font=FONT, TextWrapped=true,
+        TextXAlignment=Enum.TextXAlignment.Left, Parent=panel
+    })
+    local empty=heading(panel,"Scanning the world...",2)
+    local gold=Color3.fromRGB(255,215,115)
+    local candidates, cards = {}, {}
+    local initialScanDone=false
+    local hpByLevel={1000,3000,6000,10000,15000,21000,27000,34000,41000,50000,58000,68000}
+    local function compactName(name)
+        return tostring(name or ""):lower():gsub("[^%w]", "")
+    end
+    local function knownSpike(name)
+        local n=compactName(name)
+        if n=="viciousbeedormantspike" then return false end
+        if n=="giftedviciousbeedormantspike" then return true end
+        return nil
+    end
+    local function knownBoss(name)
+        local n=compactName(name)
+        if n=="viciousbee" or n=="rogueviciousbee" then return false end
+        if n=="giftedviciousbee" or n=="giftedrogueviciousbee" or n=="roguegiftedviciousbee" then return true end
+        return nil
+    end
+    local function validLevel(value)
+        local n=tonumber(value)
+        if n and n>=1 and n<math.huge and n==math.floor(n) then return n end
+        return nil
+    end
+    local function readLevel(object)
+        local n=validLevel(object:GetAttribute("Level")) or validLevel(object:GetAttribute("Lvl"))
+        if n then return n end
+        local v=object:FindFirstChild("Level") or object:FindFirstChild("Lvl")
+        if v and (v:IsA("NumberValue") or v:IsA("IntValue") or v:IsA("StringValue")) then
+            n=validLevel(v.Value)
+            if n then return n end
+        end
+        -- MonsterTypes.Make may leave its Level NumberValue at zero. The
+        -- standard MonsterGui uses the exact Lvl from the server's GUI payload.
+        local attach=object:FindFirstChild("MonsterGuiAttach",true)
+        local row=attach and attach:FindFirstChild("NameRow",true)
+        local text=row and row:FindFirstChildWhichIsA("TextLabel",true)
+        if text then return validLevel(text.Text:match("[Ll][Vv][Ll]%s*%.?%s*(%d+)")) end
+        return nil
+    end
+    local function reward(level,gifted)
+        if not level then return nil end
+        if gifted then
+            return level<=3 and 6 or level<=6 and 9 or level<=9 and 12 or 15
+        end
+        return level<=3 and 1 or level<=6 and 2 or level<=9 and 3 or 4
+    end
+    local function hpLevel(maxHP,gifted)
+        if not maxHP or maxHP<=0 then return nil end
+        local base=maxHP/(gifted and 2 or 1)
+        for i,v in ipairs(hpByLevel) do
+            if math.abs(base-v)<0.01 then return i end
+        end
+        return nil
+    end
+    local function fmt(n)
+        if not n then return "--" end
+        local s=tostring(math.floor(n+0.5))
+        local formatted=s:reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,","")
+        return formatted
+    end
+    local function fieldAt(object,pos,zones)
+        local field=object:GetAttribute("Field") or object:GetAttribute("FieldName")
+        if type(field)=="string" and field~="" then return field end
+        if not (pos and zones) then return "Unknown field" end
+        local best,dist=nil,math.huge
+        for _,zone in ipairs(zones:GetChildren()) do
+            -- Use actual live field bounds so future field additions are supported.
+            if zone:IsA("BasePart") or zone:IsA("Model") then
+                local cf,size
+                if zone:IsA("BasePart") then cf,size=zone.CFrame,zone.Size
+                elseif zone:IsA("Model") then cf,size=zone:GetBoundingBox() end
+                if cf and size then
+                    local p=cf:PointToObjectSpace(pos)
+                    if math.abs(p.X)<=size.X/2+3 and math.abs(p.Z)<=size.Z/2+3 and math.abs(p.Y)<=size.Y/2+40 then
+                        local d=p.X*p.X+p.Z*p.Z+p.Y*p.Y
+                        if d<dist then best,dist=zone.Name,d end
+                    end
+                end
+            end
+        end
+        return best or "Unknown field"
+    end
+    local function discover(object)
+        if object:IsA("BasePart") and knownSpike(object.Name)~=nil then
+            candidates[object]="spike"
+        elseif object:IsA("Model") and knownBoss(object.Name)~=nil then
+            candidates[object]="boss"
+        elseif object:IsA("StringValue") and object.Name=="MonsterType" and knownBoss(object.Value)~=nil then
+            if object.Parent and object.Parent:IsA("Model") then candidates[object.Parent]="boss" end
+        end
+    end
+    local function readEncounter(object,kind,zones)
+        if kind=="spike" then
+            local gifted=knownSpike(object.Name)
+            if gifted==nil then return nil end
+            local flag=object:GetAttribute("Gifted")
+            if type(flag)=="boolean" then gifted=flag end
+            local level=readLevel(object)
+            return {object=object,field=fieldAt(object,object.Position,zones),gifted=gifted,
+                level=level,kind=kind,maxHP=level and hpByLevel[math.min(level,#hpByLevel)]*(gifted and 2 or 1),
+                reward=reward(level,gifted)}
+        end
+        local typeValue=object:FindFirstChild("MonsterType")
+        local gifted=typeValue and typeValue:IsA("StringValue") and knownBoss(typeValue.Value)
+        -- false is a valid non-gifted classification, so avoid truthy fallback.
+        if gifted==nil or (not typeValue) or not typeValue:IsA("StringValue") then gifted=knownBoss(object.Name) end
+        if gifted==nil then return nil end
+        local hum=object:FindFirstChildOfClass("Humanoid")
+        -- Require a monster marker (or the exact rogue glow), not a hive pet.
+        local glow=object:FindFirstChild("RogueViciousBeeGlow",true)
+        if not hum or not ((typeValue and typeValue:IsA("StringValue") and knownBoss(typeValue.Value)~=nil) or glow) then return nil end
+        if hum.Health<=0 then return nil end
+        local level=readLevel(object)
+        local inferred=false
+        if not level then level=hpLevel(hum.MaxHealth,gifted); inferred=level~=nil end
+        local root=object.PrimaryPart or object:FindFirstChild("HumanoidRootPart")
+        local pos=root and root:IsA("BasePart") and root.Position or object:GetPivot().Position
+        return {object=object,kind=kind,gifted=gifted,level=level,inferred=inferred,
+            field=fieldAt(object,pos,zones),hp=hum.Health,maxHP=hum.MaxHealth,reward=reward(level,gifted)}
+    end
+    local function label(parent,x,y,w,h,size,color,font,align)
+        return create("TextLabel",{Position=UDim2.new(x,8,y,0),Size=UDim2.new(w,-16,0,h),
+            BackgroundTransparency=1,Text="",TextSize=size,TextColor3=color,Font=font,
+            TextXAlignment=align or Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,Parent=parent})
+    end
+    local function makeCard()
+        local frame=create("Frame",{Size=UDim2.new(1,0,0,104),BackgroundColor3=THEME.Control,BorderSizePixel=0,Parent=panel},5)
+        local field=label(frame,0,0,0.72,22,14,THEME.Text,FONT_BOLD)
+        local state=label(frame,0.72,0,0.28,22,11,THEME.Green,FONT_BOLD,Enum.TextXAlignment.Right)
+        local level=label(frame,0,0.22,1,19,12,THEME.Text,FONT_BOLD)
+        local hp=label(frame,0,0.42,1,18,12,THEME.Muted,FONT)
+        local bar=create("Frame",{Position=UDim2.new(0,8,0,68),Size=UDim2.new(1,-16,0,6),BackgroundColor3=THEME.Border,BorderSizePixel=0,Parent=frame},3)
+        local fill=create("Frame",{Size=UDim2.fromScale(0,1),BackgroundColor3=THEME.Green,BorderSizePixel=0,Parent=bar},3)
+        local stingers=label(frame,0,0.76,1,20,12,gold,FONT_BOLD)
+        return {frame=frame,field=field,state=state,level=level,hp=hp,fill=fill,stingers=stingers}
+    end
+    local function updateCard(card,data,order)
+        card.frame.LayoutOrder=order
+        card.field.Text=data.field
+        card.state.Text=data.kind=="spike" and "DORMANT" or "ACTIVE"
+        card.state.TextColor3=data.kind=="spike" and THEME.Accent or THEME.Green
+        local levelText=data.level and tostring(data.level) or "?"
+        if data.inferred then levelText=(data.level==#hpByLevel and "12+" or "~"..levelText) end
+        card.level.Text=(data.gifted and "Gifted Vicious Bee" or "Vicious Bee").."  |  Lv. "..levelText
+        card.level.TextColor3=data.gifted and gold or THEME.Text
+        if data.kind=="spike" then
+            card.hp.Text="Not active  |  Expected HP: "..fmt(data.maxHP)
+            card.fill.Size=UDim2.fromScale(0,1)
+        else
+            card.hp.Text="HP: "..fmt(data.hp).." / "..fmt(data.maxHP)
+            card.fill.Size=UDim2.fromScale(data.maxHP>0 and math.clamp(data.hp/data.maxHP,0,1) or 0,1)
+        end
+        card.stingers.Text=data.reward and ("Stingers: "..data.reward.." base  |  +5 daily if eligible") or "Stingers: unknown (level unavailable)"
+    end
+    local function update()
+        local zones=next(candidates) and fieldFolder() or nil
+        local list,seen={},{}
+        for object,kind in pairs(candidates) do
+            if not object:IsDescendantOf(workspace) then candidates[object]=nil
+            else
+                local data=readEncounter(object,kind,zones)
+                if data then table.insert(list,data); seen[object]=true end
+            end
+        end
+        table.sort(list,function(a,b)
+            if a.gifted~=b.gifted then return a.gifted end
+            if a.kind~=b.kind then return a.kind=="boss" end
+            if (a.level or 0)~=(b.level or 0) then return (a.level or 0)>(b.level or 0) end
+            return a.field<b.field
+        end)
+        local active,spikes=0,0
+        for i,data in ipairs(list) do
+            if data.kind=="spike" then spikes=spikes+1 else active=active+1 end
+            local card=cards[data.object]
+            if not card then card=makeCard(); cards[data.object]=card end
+            updateCard(card,data,i+2)
+        end
+        for object,card in pairs(cards) do
+            if not seen[object] then card.frame:Destroy(); cards[object]=nil end
+        end
+        status.Text=string.format("VICIOUS BEE  |  %d active  /  %d spikes",active,spikes)
+        status.TextColor3=#list>0 and THEME.Green or THEME.Muted
+        empty.Visible=#list==0
+        empty.Text=initialScanDone and "No visible Vicious Bee or dormant spike" or "Scanning the world..."
+    end
+    connect(workspace.DescendantAdded,discover)
+    connect(workspace.DescendantRemoving,function(object) candidates[object]=nil end)
+    task.spawn(function()
+        local objects=workspace:GetDescendants()
+        for i,object in ipairs(objects) do
+            if not gui.Parent then return end
+            if object:IsDescendantOf(workspace) then discover(object) end
+            if i%1500==0 then task.wait() end
+        end
+        objects=nil; initialScanDone=true
+        while gui.Parent do
+            local ok,err=pcall(update)
+            if not ok then status.Text="Tracker error - live data unavailable"; status.TextColor3=THEME.Red; warn("[BTH] Vicious tracker:",err) end
+            task.wait(0.5)
+        end
+    end)
+end
+
 switchTab("Home")
 local started = os.clock()
 task.spawn(function()
@@ -3032,4 +3267,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.17] Successfully loaded!")
+print("[BTH Hub v1.6.1] Successfully loaded!")
