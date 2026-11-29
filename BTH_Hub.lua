@@ -1,4 +1,4 @@
--- BTH Hub v1.6.34
+-- BTH Hub v1.6.35
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.34", 5)
+infoRow(homePanel, "BTH Hub v1.6.35", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -2181,7 +2181,7 @@ do
     local function statusLabel(parent, message)
         return create("TextLabel", {Size=UDim2.new(1,0,0,130), LayoutOrder=4, BackgroundTransparency=1, Text=message, TextSize=11, Font=FONT, TextColor3=THEME.Muted, TextWrapped=true, TextXAlignment=Enum.TextXAlignment.Left, TextYAlignment=Enum.TextYAlignment.Top, Parent=parent})
     end
-    local result = statusLabel(left, "Stand at the Wind Shrine to donate one Enzyme.")
+    local result = statusLabel(left, "Stand at the Wind Shrine to donate one Blue Extract.")
     local marketResult = statusLabel(right, "50 Tickets + 1T Honey. Market cooldown: 30 minutes.")
     local function nearInteraction(spec)
         local root = liveRoot()
@@ -2229,7 +2229,7 @@ do
     -- Match the native WindShrineGui.Confirm call. The server itself validates
     -- inventory, cooldown, range and bee count. Avoid a blocking stat refresh.
     local donationPending = false
-    makeButton(left, "Donate 1 Enzyme", 3, function()
+    makeButton(left, "Donate 1 Blue Extract", 3, function()
         if donationPending then return end
         if busy or teleportBusy then result.Text = "Another action is still running."; return end
         if State.farm or State.dig then
@@ -2273,9 +2273,9 @@ do
                     result.Text = "Action canceled: stay at the shrine with farming off."; return
                 end
                 stage = "donation request"
-                result.Text = "Sending one Enzyme donation..."
+                result.Text = "Sending one Blue Extract donation..."
                 sent = true
-                local response = events.ClientCall("WindShrineDonation", "Enzymes", 1)
+                local response = events.ClientCall("WindShrineDonation", "BlueExtract", 1)
                 if not gui.Parent then return end
                 local lines = {}
                 if type(response) == "table" then
@@ -3075,4 +3075,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.34] Successfully loaded!")
+print("[BTH Hub v1.6.35] Successfully loaded!")
