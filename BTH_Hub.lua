@@ -1,4 +1,4 @@
--- BTH Hub v1.6.20
+-- BTH Hub v1.6.21
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.20", 5)
+infoRow(homePanel, "BTH Hub v1.6.21", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -1866,21 +1866,25 @@ do
     -- Only read native hive-balloon data. No field balloon amplifier assumptions.
     function timer.readBalloon()
         local runtime = workspace:FindFirstChild("Runtime")
-        local function readFolder(root)
+        local function findModel(root)
             local folder = root and root:FindFirstChild("HiveBalloons")
-            local model = folder and folder:FindFirstChild("HiveBalloon_" .. Player.UserId)
-            return model and cleanNumber(model:GetAttribute("HiveBalloonPollenExact")) or nil
+            return folder and folder:FindFirstChild("HiveBalloon_" .. Player.UserId)
         end
-        local amount = readFolder(runtime and runtime:FindFirstChild("Balloons"))
-            or readFolder(workspace:FindFirstChild("Balloons"))
+        local model = findModel(runtime and runtime:FindFirstChild("Balloons"))
+            or findModel(workspace:FindFirstChild("Balloons"))
+        local amount = model and cleanNumber(model:GetAttribute("HiveBalloonPollenExact"))
         if amount ~= nil then return amount end
         if cache then
             local ok, stats = pcall(function() return cache:Peek() end)
             if ok and type(stats) == "table" then
                 local balloon = stats.HiveBalloon
-                -- An absent cache entry is not evidence that the live balloon is empty.
                 if type(balloon) == "table" then
                     return cleanNumber(balloon.PollenExact) or cleanNumber(balloon.Pollen)
+                elseif balloon == nil and not model and type(stats.Totals) == "table" then
+                    -- completeHiveBalloon removes both the stat and the visual.
+                    -- Require initialized cache and absence of the model; the
+                    -- caller still requires stable native idle before departing.
+                    return 0
                 end
             end
         end
@@ -2035,6 +2039,7 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                 local convertedGain = 0
                                 local fullConfirmedAt -- only actual cumulative conversion awards
                                 local watchdogReported = false
+                                local nativeEmptySince
                                 local sawMaking = conversionActive()
                                 if fullConversion then
                                     print("[BTH] Hive conversion arrival:", "bag", remaining, "balloon", balloonPrevious, "converted total", convertedAtStart)
@@ -2114,11 +2119,19 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                             setStatus("Arrival pollen converted")
                                             break
                                         end
-                                        -- Native completion can also end the visit immediately.
-                                        if bagClear and balloonPollen == 0 and not making and (sawMaking or (arrivalLoad == 0 and requestDone and not requestFailure)) then
-                                            print("[BTH] Hive conversion complete: native empty and idle")
-                                            setStatus("Hive conversion complete")
-                                            break
+                                        -- The server destroys an emptied hive balloon and clears its
+                                        -- cache entry. Confirm empty and idle over several samples,
+                                        -- including when the cumulative stat is stale or rounded.
+                                        if bagClear and balloonPollen == 0 and not making and
+                                            (sawMaking or fullConfirmedAt or (requestDone and not requestFailure)) then
+                                            nativeEmptySince = nativeEmptySince or now
+                                            if now - nativeEmptySince >= 1.5 then
+                                                print("[BTH] Hive conversion complete: native empty and idle")
+                                                setStatus("Hive conversion complete")
+                                                break
+                                            end
+                                        else
+                                            nativeEmptySince = nil
                                         end
                                         -- The watchdog is diagnostic only. It must NEVER cause
                                         -- a field return, even after the first genuine payout.
@@ -2127,6 +2140,11 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                             warn("[BTH] Hive conversion still pending after watchdog:", "arrival", arrivalLoad, "converted", convertedGain, "total", totalConverted, "balloon", balloonPollen, "bag", pollen, "making", making)
                                         end
                                         if requestFailure and not fullConfirmedAt and not making then error(requestFailure) end
+                                        -- Never leave with unconfirmed pollen just because a timer
+                                        -- expired. Report a genuine idle stall instead of hanging.
+                                        if not making and not nativeEmptySince and now - lastProgress > 90 then
+                                            error("Hive conversion stalled: check balloon and backpack; no confirmed completion")
+                                        end
                                         if fullConfirmedAt then
                                             setStatus(watchdogReported and "Waiting for confirmed completion" or "Converting arrival pollen")
                                         elseif sawMaking and arrivalLoad == nil then
@@ -3249,4 +3267,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.20] Successfully loaded!")
+print("[BTH Hub v1.6.21] Successfully loaded!")
