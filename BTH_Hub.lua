@@ -1,4 +1,4 @@
--- BTH Hub v1.6.11
+-- BTH Hub v1.6.12
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.11", 5)
+infoRow(homePanel, "BTH Hub v1.6.12", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -3529,19 +3529,53 @@ do
         if math.abs(logHits - hits) < 0.0001 then return hits end
         return nil
     end
+    local discovered = {}
+    local scanAt = 0
+    local function scanModels()
+        table.clear(discovered)
+        for _, model in ipairs(workspace:GetDescendants()) do
+            if model:IsA("Model") then
+                local kind = model:GetAttribute("ClientMotionKind")
+                local body = model:FindFirstChild("BalloonBody")
+                if kind == "FieldBalloon" or (body and model:FindFirstChild("PlayerName")) then
+                    discovered[model] = true
+                end
+            end
+        end
+        scanAt = os.clock() + 2
+    end
     local function refresh()
         local balloons = workspace:FindFirstChild("Balloons")
         local folder = balloons and balloons:FindFirstChild("FieldBalloons")
-        local seen = {}
-        local count, total, peak, capped, missing = 0, 0, 0, 0, 0
+        local seen, candidates = {}, {}
+        local count, total, peak, capped, missing, owned, other, unknown = 0, 0, 0, 0, 0, 0, 0, 0
+        if os.clock() >= scanAt then scanModels() end
+        for model in pairs(discovered) do
+            if model:IsDescendantOf(workspace) then candidates[model] = true
+            else discovered[model] = nil end
+        end
         if folder then
             for _, model in ipairs(folder:GetChildren()) do
-                local owner = model:FindFirstChild("PlayerName")
-                local body = model:FindFirstChild("BalloonBody")
-                if model:IsA("Model") and owner and owner:IsA("StringValue")
-                    and owner.Value == Player.Name and body and body:IsA("BasePart")
-                    and model:GetAttribute("ClientMotionKind") == "FieldBalloon" then
-                    local raw = model:GetAttribute("PollenMultiplier")
+                if model:IsA("Model") then candidates[model] = true end
+            end
+        end
+        for model in pairs(candidates) do
+            local kind = model:GetAttribute("ClientMotionKind")
+            local raw = model:GetAttribute("PollenMultiplier")
+            local body = model:FindFirstChild("BalloonBody", true)
+            local owner = model:FindFirstChild("PlayerName")
+            local inFieldFolder = folder and model:IsDescendantOf(folder)
+            local parentName = model.Parent and model.Parent.Name:lower() or ""
+            local isField = kind == "FieldBalloon" or (kind == nil and
+                (inFieldFolder or parentName == "fieldballoons" or
+                    (validMultiplier(raw) and model:FindFirstChild("ZoneName") ~= nil)))
+            if isField and body and body:IsA("BasePart") then
+                if not owner or not owner:IsA("StringValue") then
+                    unknown = unknown + 1
+                elseif owner.Value ~= Player.Name then
+                    other = other + 1
+                else
+                    owned = owned + 1
                     if validMultiplier(raw) then
                         seen[model] = true
                         local effective = math.min(raw, 100)
@@ -3571,9 +3605,14 @@ do
         for model in pairs(labels) do
             if not seen[model] then removeLabel(model) end
         end
-        status.Text = not folder and "Waiting for field balloons"
-            or (missing > 0 and string.format("On | %d without amp data", missing) or "Balloon overlay: On")
-        countLabel.Text = string.format("Active: %d", count)
+        if owned == 0 then
+            status.Text = string.format("No owned field balloons | Other: %d | Unknown: %d", other, unknown)
+        elseif missing > 0 then
+            status.Text = string.format("On | %d without amp data", missing)
+        else
+            status.Text = folder and "Balloon overlay: On" or "On | Fallback detection"
+        end
+        countLabel.Text = string.format("Active: %d / %d", count, owned)
         avgLabel.Text = count > 0 and ("Average pollen amp: x" .. fmt(total / count)) or "Average pollen amp: --"
         peakLabel.Text = count > 0 and ("Highest pollen amp: x" .. fmt(peak)) or "Highest pollen amp: --"
         capLabel.Text = count > 0 and string.format("At x100 cap: %d / %d", capped, count) or "At x100 cap: --"
@@ -3581,6 +3620,8 @@ do
     local function stop()
         if updateConnection then updateConnection:Disconnect(); updateConnection = nil end
         elapsed = 0
+        scanAt = 0
+        table.clear(discovered)
         clearLabels()
     end
     local function safeRefresh()
@@ -3715,4 +3756,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.11] Successfully loaded!")
+print("[BTH Hub v1.6.12] Successfully loaded!")
