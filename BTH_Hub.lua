@@ -1,4 +1,4 @@
--- BTH Hub v1.5.11
+-- BTH Hub v1.5.12
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.11", 5)
+infoRow(homePanel, "BTH Hub v1.5.12", 5)
 -- Independent movement setting. Do not include it in Farming's master toggle.
 do
     local targetSpeed = 60
@@ -1571,14 +1571,14 @@ do
         if count==0 then return end
         return (total/#offsets)*0.7 + lowest*0.3
     end
-    -- Verify actual position and facing at every Auto Dig attempt. Do not dig
-    -- during travel or with missing data. Standalone Auto Dig is unchanged.
+    -- Verify actual position and facing at every Auto Dig attempt, including
+    -- while walking toward tokens, bubbles, or fresh patches. Missing data
+    -- still blocks digging. Standalone Auto Dig is unchanged.
     canDigFarm=function()
         if not State.farm or State.phase~="Farming" or not selectedField then return false end
         local zone=getField(selectedField)
         local root=liveRoot()
         if not zone or not root or idlePatch.zone~=zone or not inField(zone,root.Position) then return false end
-        if tokenGoal and horizontalDistance(root.Position,tokenGoal)>1.5 then return false end
         local _,stamp,projection,radius,power=collectorInfo(root,os.clock())
         if not stamp then return false end
         local patterns=makePattern(zone,stamp,projection,radius,power)
@@ -2835,4 +2835,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.11] Successfully loaded!")
+print("[BTH Hub v1.5.12] Successfully loaded!")
