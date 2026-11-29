@@ -1,4 +1,4 @@
--- BTH Hub v1.6.7
+-- BTH Hub v1.6.8
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.7", 5)
+infoRow(homePanel, "BTH Hub v1.6.8", 5)
 -- Independent anti-idle control. Never disable the game's own event connections.
 do
     local enabled, busy = false, false
@@ -1943,6 +1943,108 @@ local function collectStep(zone, root, pickupOnly)
         tokenStatus.Text = "Patch: " .. activity
     end
 end
+-- Honey Mark priority: read native mark events; never create conversion links.
+-- MarkConversionLinks deducts pollen as soon as a link starts, and finishes
+-- that link even after leaving the zone. Release movement once the bag drops.
+local honeyMarks = {}
+do
+    local marks, target = {}, nil
+    local function clear()
+        if target then
+            target = nil
+            resetTokenTarget()
+        end
+    end
+    honeyMarks.clear = clear
+    local function valid(mark, zone, now)
+        return mark and marks[mark.id] == mark and now < mark.expires
+            and now >= (mark.retryAt or 0) and inField(zone, mark.pos)
+    end
+    function honeyMarks.step(zone, root, pollen, capacity)
+        local now = os.clock()
+        if not pollen or not capacity or capacity <= 0 or pollen / capacity <= 0.5
+            or not inField(zone, root.Position) then
+            clear()
+            return false
+        end
+        if target and not valid(target.mark, zone, now) then clear() end
+        if target then
+            local mark = target.mark
+            local distance = horizontalDistance(root.Position, mark.pos)
+            if distance < math.max(0.5, mark.radius - 1) then
+                target.entered = target.entered or now
+            end
+            if distance < target.best - 0.5 then
+                target.best, target.progress = distance, now
+            end
+            -- Do not camp an unproductive mark or prevent a full bag return.
+            if (target.entered and now - target.entered >= 1.0)
+                or now - target.progress >= 2.5 or now >= target.deadline then
+                mark.retryAt = now + 4
+                clear()
+            end
+        end
+        if not target then
+            local best, bestDist
+            for id, mark in pairs(marks) do
+                if now >= mark.expires then
+                    marks[id] = nil
+                elseif valid(mark, zone, now) then
+                    local dist = horizontalDistance(root.Position, mark.pos)
+                    if not bestDist or dist < bestDist then best, bestDist = mark, dist end
+                end
+            end
+            if not best then return false end
+            resetTokenTarget()
+            clearIdlePatch()
+            local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
+            local speed = humanoid and math.max(4, humanoid.WalkSpeed) or 16
+            target = {mark=best, best=bestDist, progress=now,
+                deadline=now + math.clamp(bestDist/speed*2+2, 3, 20)}
+        end
+        tokenGoal = target.mark.pos
+        tokenStatus.Text = "Priority: " .. target.mark.name
+        return true
+    end
+    -- These are ordinary server-to-client events. Decode using the native
+    -- codec so packed and unpacked payloads both work. All connections use
+    -- the hub cleanup registry; no replacement of the game's own listeners.
+    task.spawn(function()
+        local network = remote.Parent.Parent
+        local codecModule = network:FindFirstChild("RemotePayloadCodec")
+        local ok, codec = pcall(require, codecModule)
+        if not ok or type(codec) ~= "table" or type(codec.UnpackArgs) ~= "function" then
+            warn("[BTH] Honey Mark priority: native codec unavailable")
+            return
+        end
+        local handlers = {
+            MarkSpawn = function(id, pos, radius, dur, name, owner, shared)
+                if (name ~= "Honey Mark" and name ~= "Honey Mark+")
+                    or (tonumber(owner) ~= Player.UserId and shared ~= true)
+                    or typeof(pos) ~= "Vector3" or id == nil then return end
+                radius, dur = tonumber(radius), tonumber(dur)
+                if not radius or radius <= 0 or not dur or dur <= 0 then return end
+                marks[id] = {id=id, pos=pos, radius=radius, name=name, expires=os.clock()+dur}
+            end,
+            MarkExtend = function(id, duration)
+                if marks[id] and tonumber(duration) then marks[id].expires = os.clock()+math.max(0, tonumber(duration)) end
+            end,
+            MarkDestroy = function(id) marks[id] = nil end,
+        }
+        for name, handler in pairs(handlers) do
+            if not gui.Parent then return end
+            local ev = remote.Parent:FindFirstChild(name)
+            if ev and ev:IsA("RemoteEvent") then
+                connect(ev.OnClientEvent, function(...)
+                    local success, args = pcall(codec.UnpackArgs, ...)
+                    if success and type(args) == "table" then handler(table.unpack(args, 1, args.n or #args)) end
+                end)
+            elseif name == "MarkSpawn" then
+                warn("[BTH] Honey Mark priority: MarkSpawn unavailable")
+            end
+        end
+    end)
+end
 local function cleanupTokens()
     table.clear(pendingPickups)
     resetTokenTarget()
@@ -1959,7 +2061,7 @@ local function cleanupTokens()
 end
 
 local function farmStatus(phase, message)
-    if phase ~= "Farming" then table.clear(pendingPickups); resetTokenTarget(); clearIdlePatch() end
+    if phase ~= "Farming" then honeyMarks.clear(); table.clear(pendingPickups); resetTokenTarget(); clearIdlePatch() end
     State.phase = phase
     phaseLabel.Text = "Phase: " .. phase
     modeLabel.Text = "Mode: " .. phase
@@ -2023,6 +2125,7 @@ end
 local function finishFarm(ticket, message)
     if farmGeneration ~= ticket or not gui.Parent then return end
     State.farm = false
+    honeyMarks.clear()
     table.clear(pendingPickups)
     resetTokenTarget()
     clearIdlePatch()
@@ -2138,6 +2241,7 @@ end
 
 setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value)
     farmGeneration += 1
+    honeyMarks.clear()
     resetTokenTarget()
     clearIdlePatch()
     cancelConversionWorker()
@@ -2216,6 +2320,11 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                 statsMissingAt = statsMissingAt or os.clock()
                                 if os.clock() - statsMissingAt > 12 then error("Backpack stats unavailable") end
                                 task.wait(0.25)
+                            elseif honeyMarks.step(zone, root, current, capacity) then
+                                statsMissingAt = nil
+                                if digError then error("Auto Dig: " .. digError) end
+                                farmStatus("Farming", "Honey Mark priority - converting in field")
+                                task.wait(0.15)
                             elseif current >= capacity then
                                 statsMissingAt = nil
                                 farmStatus("Returning", "Backpack full - returning to hive")
@@ -3286,4 +3395,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.7] Successfully loaded!")
+print("[BTH Hub v1.6.8] Successfully loaded!")
