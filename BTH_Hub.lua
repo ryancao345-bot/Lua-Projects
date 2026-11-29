@@ -1,4 +1,4 @@
--- BTH Hub v1.6.8
+-- BTH Hub v1.6.9
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.8", 5)
+infoRow(homePanel, "BTH Hub v1.6.9", 5)
 -- Independent anti-idle control. Never disable the game's own event connections.
 do
     local enabled, busy = false, false
@@ -1948,14 +1948,80 @@ end
 -- that link even after leaving the zone. Release movement once the bag drops.
 local honeyMarks = {}
 do
-    local marks, target = {}, nil
+    local marks, target, markToken = {}, nil, nil
     local function clear()
-        if target then
-            target = nil
+        if target or markToken then
+            target, markToken = nil, nil
             resetTokenTarget()
         end
     end
     honeyMarks.clear = clear
+    local function isMarkToken(record)
+        local name = tostring(record.name or ""):lower():gsub("[^%w]", "")
+        return name == "honeymark" or name == "honeymarkplus"
+    end
+    function honeyMarks.checkTokenArrival(root)
+        if markToken and not markToken.arrived then
+            local record = markToken.record
+            if not liveToken(record) or horizontalDistance(root.Position, record.origin) <= pickupArrivalRadius(record) then
+                markToken.arrived = os.clock()
+                tokenGoal = nil
+            end
+        end
+    end
+    local function tokenStep(zone, root, now)
+        if markToken then
+            local record = markToken.record
+            local distance = horizontalDistance(root.Position, record.origin)
+            -- Give the native pickup and MarkSpawn events time to arrive, even
+            -- if the bag is already full. Never invoke the pickup ourselves.
+            if not liveToken(record) or distance <= pickupArrivalRadius(record) then
+                markToken.arrived = markToken.arrived or now
+            end
+            if markToken.arrived then
+                tokenGoal = nil
+                if now - markToken.arrived < 1.4 then
+                    tokenStatus.Text = "Priority: waiting for Honey Mark"
+                    return true
+                end
+            elseif eligibleToken(record, zone, root) then
+                if distance < markToken.best - 0.5 then
+                    markToken.best, markToken.progress = distance, now
+                end
+                if now < markToken.deadline and now - markToken.progress < 2.5 then
+                    tokenGoal = record.origin
+                    tokenStatus.Text = "Priority: " .. record.name .. " token"
+                    return true
+                end
+            end
+            if liveToken(record) then deferFailedPickup(record, now) end
+            markToken = nil
+            resetTokenTarget()
+        end
+        local best, bestDist
+        for _, record in pairs(tokenRecords) do
+            if isMarkToken(record) and eligibleToken(record, zone, root) then
+                local distance = horizontalDistance(root.Position, record.origin)
+                if not bestDist or distance < bestDist then best, bestDist = record, distance end
+            end
+        end
+        if not best then return false end
+        resetTokenTarget()
+        clearIdlePatch()
+        pendingPickups[best] = nil
+        local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
+        local speed = humanoid and math.max(4, humanoid.WalkSpeed) or 16
+        markToken = {record=best, best=bestDist, progress=now,
+            deadline=now + math.clamp(bestDist/speed*2+2, 3, 20)}
+        if bestDist <= pickupArrivalRadius(best) then
+            markToken.arrived = now
+            tokenStatus.Text = "Priority: waiting for Honey Mark"
+        else
+            tokenGoal = best.origin
+            tokenStatus.Text = "Priority: " .. best.name .. " token"
+        end
+        return true
+    end
     local function valid(mark, zone, now)
         return mark and marks[mark.id] == mark and now < mark.expires
             and now >= (mark.retryAt or 0) and inField(zone, mark.pos)
@@ -1994,7 +2060,9 @@ do
                     if not bestDist or dist < bestDist then best, bestDist = mark, dist end
                 end
             end
-            if not best then return false end
+            if not best then return tokenStep(zone, root, now) end
+            -- An existing physical mark always preempts a mark token.
+            markToken = nil
             resetTokenTarget()
             clearIdlePatch()
             local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
@@ -2099,6 +2167,7 @@ local function lockMovement()
                     if root then
                         -- Check pickup arrival every rendered frame, not just every
                         -- 0.15s farm tick (9 studs at a WalkSpeed of 60).
+                        honeyMarks.checkTokenArrival(root)
                         local target = tokenTarget
                         if target and inField(target.zone, root.Position) and
                             (horizontalDistance(root.Position,target.record.origin) <= pickupArrivalRadius(target.record)
@@ -2323,7 +2392,7 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                             elseif honeyMarks.step(zone, root, current, capacity) then
                                 statsMissingAt = nil
                                 if digError then error("Auto Dig: " .. digError) end
-                                farmStatus("Farming", "Honey Mark priority - converting in field")
+                                farmStatus("Farming", "Honey Mark priority - field conversion")
                                 task.wait(0.15)
                             elseif current >= capacity then
                                 statsMissingAt = nil
@@ -3395,4 +3464,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.8] Successfully loaded!")
+print("[BTH Hub v1.6.9] Successfully loaded!")
