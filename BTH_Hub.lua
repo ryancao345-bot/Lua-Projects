@@ -1,4 +1,4 @@
--- BTH Hub v1.6.17
+-- BTH Hub v1.6.18
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.17", 5)
+infoRow(homePanel, "BTH Hub v1.6.18", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -580,9 +580,10 @@ do
     end)
     requestAntiIdle(true)
 end
--- Independent movement setting. Do not include it in Farming's master toggle.
+-- Manual movement setting with a temporary Auto Farm speed override.
 do
     local targetSpeed = 60
+    local farmSpeed = 100
     local enabled = false
     local trackedHumanoid, normalSpeed, appliedSpeed
     heading(movementPanel, "MOVEMENT", 1)
@@ -596,7 +597,12 @@ do
         end
     end
     local function updateSpeed()
-        if not enabled or not gui.Parent then return end
+        if not gui.Parent then return end
+        if not enabled and not State.farm then
+            releaseSpeed()
+            return
+        end
+        local desiredSpeed = State.farm and farmSpeed or targetSpeed
         local character = Player.Character
         local h = character and character:FindFirstChildOfClass("Humanoid")
         if h ~= trackedHumanoid then
@@ -613,14 +619,14 @@ do
         end
         -- Respect zero-speed locks and seated states rather than fighting them.
         if current <= 0 or h.Sit then return end
-        if math.abs(current - targetSpeed) > 0.001 then
-            appliedSpeed = targetSpeed
-            h.WalkSpeed = targetSpeed
+        if math.abs(current - desiredSpeed) > 0.001 then
+            appliedSpeed = desiredSpeed
+            h.WalkSpeed = desiredSpeed
         end
     end
     local _, requestSpeedBoost = makeToggle(movementPanel, "Speed Boost", 2, function(value)
         enabled = value
-        if enabled then updateSpeed() else releaseSpeed() end
+        updateSpeed()
     end)
     local row = create("Frame", {
         Size = UDim2.new(1, 0, 0, 36), LayoutOrder = 3,
@@ -652,7 +658,7 @@ do
     end)
     create("TextLabel", {
         Size = UDim2.new(1, 0, 0, 32), LayoutOrder = 4,
-        BackgroundTransparency = 1, Text = "Enter 1–100. Game may limit speed.",
+        BackgroundTransparency = 1, Text = "Manual: 1–100. Auto Farm: 100. Game may limit speed.",
         TextSize = 10, Font = FONT, TextColor3 = THEME.Muted,
         TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top, Parent = movementPanel
@@ -1696,7 +1702,7 @@ local function lockMovement()
                     local root = liveRoot()
                     if root then
                         -- Check pickup arrival every rendered frame, not just every
-                        -- 0.15s farm tick (9 studs at a WalkSpeed of 60).
+                        -- 0.15s farm tick (15 studs at a WalkSpeed of 100).
                         local target = bubbleTarget
                         if target and inField(target.zone, root.Position) and
                             (horizontalDistance(root.Position,target.record.origin) <= BUBBLE_ARRIVAL_RADIUS
@@ -3209,4 +3215,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.17] Successfully loaded!")
+print("[BTH Hub v1.6.18] Successfully loaded!")
