@@ -1,4 +1,4 @@
--- BTH Hub v1.6.4
+-- BTH Hub v1.6.5
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.4", 5)
+infoRow(homePanel, "BTH Hub v1.6.5", 5)
 -- Independent anti-idle control. Never disable the game's own event connections.
 do
     local enabled, busy = false, false
@@ -581,6 +581,93 @@ do
     end)
     -- Enable by default through the same path as a manual toggle click.
     requestSpeedBoost(true)
+end
+-- Day/night display: the server replicates IsNight, but not its transition time.
+-- Mid-cycle joins use a nominal remaining-time range until we see a phase change.
+do
+    local storage = game:GetService("ReplicatedStorage")
+    local DAY_SECONDS, NIGHT_SECONDS = 900, 155
+    local clock = {source=nil, night=nil, since=nil, synced=false}
+    local function findNightFlag()
+        local flag = storage:FindFirstChild("IsNight")
+        if flag and flag:IsA("BoolValue") then return flag end
+        flag = workspace:FindFirstChild("IsNight")
+        if flag and flag:IsA("BoolValue") then return flag end
+        flag = workspace:FindFirstChild("NightBellUsed")
+        if flag and flag:IsA("BoolValue") then return flag end
+        return nil
+    end
+    local function observe(state, source, night, now)
+        if not source or type(night) ~= "boolean" then
+            state.source, state.night, state.since, state.synced = nil, nil, nil, false
+        elseif state.source ~= source or state.night == nil then
+            state.source, state.night, state.since, state.synced = source, night, now, false
+        elseif state.night ~= night then
+            state.night, state.since, state.synced = night, now, true
+        end
+    end
+    local function formatTime(seconds)
+        local total = math.max(0, math.ceil(seconds))
+        return string.format("%02d:%02d", math.floor(total / 60), total % 60)
+    end
+    local function readCycle(state, now)
+        if state.night == nil then return "Waiting for cycle data", "--:--", "--:--", nil end
+        local night = state.night
+        local duration = night and NIGHT_SECONDS or DAY_SECONDS
+        local following = night and DAY_SECONDS or NIGHT_SECONDS
+        local remaining = duration - math.max(0, now - state.since)
+        local phase = night and "NIGHT" or "DAY"
+        local nextTime, followingTime, status
+        if remaining <= 0 then
+            -- Never invent a transition if the live game runs a different schedule.
+            nextTime, followingTime, status = "Waiting...", "--:--", "Awaiting change"
+        elseif state.synced then
+            nextTime = "~" .. formatTime(remaining)
+            followingTime = "~" .. formatTime(remaining + following)
+            status = "Estimated"
+        else
+            nextTime = "0:00–" .. formatTime(remaining)
+            followingTime = formatTime(following) .. "–" .. formatTime(remaining + following)
+            status = "Syncing"
+        end
+        if night then return phase .. "  ·  " .. status, followingTime, nextTime, night end
+        return phase .. "  ·  " .. status, nextTime, followingTime, night
+    end
+    heading(movementPanel, "DAY / NIGHT", 5)
+    local row = create("Frame", {
+        Size = UDim2.new(1, 0, 0, 76), LayoutOrder = 6,
+        BackgroundColor3 = THEME.Control, BorderSizePixel = 0, Parent = movementPanel
+    }, 4)
+    local function cycleLabel(y, size, font, color)
+        return create("TextLabel", {
+            Size = UDim2.new(1, -18, 0, 22), Position = UDim2.fromOffset(9, y),
+            BackgroundTransparency = 1, Text = "", TextSize = size, Font = font,
+            TextColor3 = color, TextXAlignment = Enum.TextXAlignment.Left, Parent = row
+        })
+    end
+    local phaseLabel = cycleLabel(5, 12, FONT_BOLD, THEME.Muted)
+    local nightLabel = cycleLabel(27, 12, FONT, THEME.Text)
+    local dayLabel = cycleLabel(49, 12, FONT, THEME.Text)
+    local function updateCycle()
+        local flag = findNightFlag()
+        local now = os.clock()
+        local night = nil
+        if flag then night = flag.Value end
+        observe(clock, flag, night, now)
+        local phase, untilNight, untilDay, currentNight = readCycle(clock, now)
+        phaseLabel.Text = phase
+        phaseLabel.TextColor3 = currentNight == nil and THEME.Muted
+            or (currentNight and THEME.Accent or Color3.fromRGB(255, 211, 120))
+        nightLabel.Text = "Until night: " .. untilNight
+        dayLabel.Text = "Until day: " .. untilDay
+    end
+    updateCycle()
+    task.spawn(function()
+        while gui.Parent do
+            task.wait(0.5)
+            if gui.Parent then updateCycle() end
+        end
+    end)
 end
 heading(farmLeft, "FARMING", 2)
 local setDigVisual, requestDig
@@ -3267,4 +3354,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.4] Successfully loaded!")
+print("[BTH Hub v1.6.5] Successfully loaded!")
