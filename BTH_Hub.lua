@@ -1,4 +1,4 @@
--- BTH Hub v1.6.9
+-- BTH Hub v1.6.10
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,90 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.9", 5)
+infoRow(homePanel, "BTH Hub v1.6.10", 5)
+-- Read-only hive export. No remote calls, movement or changes to the hive.
+do
+    local function formatHive(hive)
+        local bees, groups = {}, {}
+        local giftedCount = 0
+        for columnKey, column in pairs(hive) do
+            local x = type(columnKey) == "string" and tonumber(columnKey:match("^x(%d+)$"))
+            if x and type(column) == "table" then
+                for rowKey, bee in pairs(column) do
+                    local y = type(rowKey) == "string" and tonumber(rowKey:match("^y(%d+)$"))
+                    if y and type(bee) == "table" and type(bee.Type) == "string" and bee.Type ~= "" and bee.Type ~= "Empty" then
+                        local gifted = false
+                        if type(bee.Traits) == "table" then
+                            for _, trait in pairs(bee.Traits) do
+                                if trait == "Gifted" then gifted = true; break end
+                            end
+                        end
+                        if gifted then giftedCount = giftedCount + 1 end
+                        local name = bee.Type
+                        local group = groups[name] or {count=0, gifted=0}
+                        groups[name] = group
+                        group.count = group.count + 1
+                        if gifted then group.gifted = group.gifted + 1 end
+                        bees[#bees+1] = {x=x, y=y, name=name, gifted=gifted, level=tonumber(bee.Level or bee.Lvl)}
+                    end
+                end
+            end
+        end
+        table.sort(bees, function(a,b)
+            if a.y ~= b.y then return a.y > b.y end
+            return a.x < b.x
+        end)
+        local names = {}
+        for name in pairs(groups) do names[#names+1] = name end
+        table.sort(names)
+        local lines = {string.format("BTH Hive | %d bees | %d gifted", #bees, giftedCount), "", "Bee counts:"}
+        for _, name in ipairs(names) do
+            local group = groups[name]
+            lines[#lines+1] = string.format("%dx %s (%d gifted)", group.count, name, group.gifted)
+        end
+        lines[#lines+1] = ""
+        lines[#lines+1] = "Slots (top to bottom):"
+        for _, bee in ipairs(bees) do
+            lines[#lines+1] = string.format("C%d,%d: %s%s | Lv. %s", bee.x, bee.y, bee.gifted and "Gifted " or "", bee.name, tostring(bee.level or "?"))
+        end
+        return table.concat(lines, "\n"), #bees
+    end
+
+    local copying = false
+    makeButton(homePanel, "Copy Hive", 6, function(button)
+        if copying then return end
+        copying = true
+        button.Text = "  Reading hive..."
+        local ok, report, count = pcall(function()
+            local rs = game:GetService("ReplicatedStorage")
+            local client = rs:FindFirstChild("Client")
+            local systems = client and client:FindFirstChild("Systems")
+            local module = systems and systems:FindFirstChild("ClientStatCache")
+            if not module or not module:IsA("ModuleScript") then error("Hive stats module unavailable") end
+            local cache = require(module)
+            if type(cache.Peek) ~= "function" then error("Hive cache unavailable") end
+            local stats = cache:Peek("Honeycomb")
+            if type(stats) ~= "table" then error("Hive data not loaded yet") end
+            local result, n = formatHive(stats)
+            if n == 0 then error("No bees in loaded hive data") end
+            return result, n
+        end)
+        if not ok then
+            if gui.Parent then button.Text = "  Copy Hive - retry"; setStatus("Hive data unavailable - retry") end
+            warn("[BTH] Copy Hive:", report)
+        elseif gui.Parent then
+            print(report)
+            local clipboard = setclipboard or toclipboard
+            local copied = type(clipboard) == "function" and pcall(clipboard, report)
+            button.Text = copied and ("  Copied " .. count .. " bees!") or ("  Printed " .. count .. " bees (F9)")
+            setStatus(copied and "Hive copied and printed" or "Hive printed; clipboard unavailable")
+        end
+        copying = false
+        task.delay(3, function()
+            if gui.Parent and button.Parent and not copying then button.Text = "  Copy Hive" end
+        end)
+    end)
+end
 -- Independent anti-idle control. Never disable the game's own event connections.
 do
     local enabled, busy = false, false
@@ -481,14 +564,14 @@ do
         status.TextColor3 = ok and THEME.Green or THEME.Red
         if not ok then warn("[BTH] Anti AFK:", err) end
     end
-    heading(homePanel, "SESSION", 6)
-    local _, requestAntiIdle = makeToggle(homePanel, "Anti AFK", 7, function(value)
+    heading(homePanel, "SESSION", 7)
+    local _, requestAntiIdle = makeToggle(homePanel, "Anti AFK", 8, function(value)
         enabled = value
         nextAttempt = os.clock() + (value and INTERVAL or 0)
         status.Text = value and "Anti AFK: Waiting" or "Anti AFK: Off"
         status.TextColor3 = THEME.Muted
     end)
-    status = infoRow(homePanel, "Anti AFK: Off", 8)
+    status = infoRow(homePanel, "Anti AFK: Off", 9)
     task.spawn(function()
         while gui.Parent do
             if enabled then sendActivity() end
@@ -3464,4 +3547,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.9] Successfully loaded!")
+print("[BTH Hub v1.6.10] Successfully loaded!")
