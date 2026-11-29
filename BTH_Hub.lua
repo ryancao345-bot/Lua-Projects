@@ -1,4 +1,4 @@
--- BTH Hub v1.6.28
+-- BTH Hub v1.6.29
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.28", 5)
+infoRow(homePanel, "BTH Hub v1.6.29", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -959,7 +959,7 @@ local function goTo(destination, stillActive)
 end
 
 heading(farmRight, "FARM STATUS", 1)
-local fieldLabel = infoRow(farmRight, "Field: Pine Tree Forest", 3)
+local fieldLabel = infoRow(farmRight, "Field: Stump Field", 3)
 local pollenLabel = infoRow(farmRight, "Backpack: --", 4)
 infoRow(farmRight, "Hive return: Manual", 5)
 local phaseLabel = infoRow(farmRight, "Phase: Idle", 6)
@@ -967,7 +967,7 @@ local sourceLabel = infoRow(farmRight, "Stats: Waiting", 7)
 local farmGeneration = 0
 local teleportBusy = false
 local setFarmVisual, requestFarm
-local selectedField = "Pine Tree Forest"
+local selectedField = "Stump Field"
 -- Bubble-only farming: native Permanent Token Link handles ability tokens.
 local bubbleRecords = {}
 local bubbleTarget
@@ -1660,7 +1660,7 @@ local selector = create("TextButton", {
 })
 local selectionLabel = create("TextLabel", {
     Size = UDim2.new(1, -33, 1, 0), Position = UDim2.fromOffset(9,0),
-    BackgroundTransparency = 1, Text = "Field: Pine Tree Forest", TextSize = 12,
+    BackgroundTransparency = 1, Text = "Field: Stump Field", TextSize = 12,
     Font = FONT, TextColor3 = THEME.Text, TextTruncate = Enum.TextTruncate.AtEnd,
     TextXAlignment = Enum.TextXAlignment.Left, Parent = selector
 })
@@ -2987,4 +2987,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.28] Successfully loaded!")
+print("[BTH Hub v1.6.29] Successfully loaded!")
