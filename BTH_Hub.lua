@@ -1,4 +1,4 @@
--- BTH Hub v1.6.14
+-- BTH Hub v1.6.16
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.14", 5)
+infoRow(homePanel, "BTH Hub v1.6.16", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -1836,8 +1836,77 @@ local function requestConversion(active)
     return ok, ok and nil or tostring(err)
 end
 
+-- Timed conversion is optional and never changes the Enable All switch.
+State.timedConversion = {enabled = false, elapsed = 0, interval = 300}
+do
+    local timer = State.timedConversion
+    local label = infoRow(farmLeft, "Next hive return: Off", 8)
+    local cache, loading
+    local function loadCache()
+        if cache or loading then return end
+        loading = true
+        task.spawn(function()
+            local ok, result = pcall(function()
+                local rs = game:GetService("ReplicatedStorage")
+                local client = rs:FindFirstChild("Client")
+                local systems = client and client:FindFirstChild("Systems")
+                local module = systems and systems:FindFirstChild("ClientStatCache")
+                if module and module:IsA("ModuleScript") then return require(module) end
+            end)
+            if ok and type(result) == "table" and type(result.Peek) == "function" then cache = result end
+            loading = false
+        end)
+    end
+    -- Only read native hive-balloon data. No field balloon amplifier assumptions.
+    function timer.readBalloon()
+        local runtime = workspace:FindFirstChild("Runtime")
+        local balloons = runtime and runtime:FindFirstChild("Balloons")
+        local folder = balloons and balloons:FindFirstChild("HiveBalloons")
+        local model = folder and folder:FindFirstChild("HiveBalloon_" .. Player.UserId)
+        local amount = model and cleanNumber(model:GetAttribute("HiveBalloonPollenExact"))
+        if amount ~= nil then return amount end
+        if cache then
+            local ok, stats = pcall(function() return cache:Peek() end)
+            if ok and type(stats) == "table" then
+                local balloon = stats.HiveBalloon
+                if balloon == nil then return 0 end
+                if type(balloon) == "table" then
+                    return cleanNumber(balloon.PollenExact) or cleanNumber(balloon.Pollen)
+                end
+            end
+        end
+        return nil -- unavailable, not proof of an empty balloon
+    end
+    makeToggle(farmLeft, "Timed Conversion (5 min)", 7, function(value)
+        timer.enabled = value
+        timer.elapsed = 0
+        if value then loadCache() end
+    end)
+    local displayElapsed = 0
+    connect(RunService.Heartbeat, function(dt)
+        if not gui.Parent then return end
+        if timer.enabled and State.farm and State.dig and State.phase == "Farming" then
+            timer.elapsed = math.min(timer.interval, timer.elapsed + dt)
+        end
+        displayElapsed += dt
+        if displayElapsed < 0.25 then return end
+        displayElapsed = 0
+        if not timer.enabled then
+            label.Text = "Next hive return: Off"
+        elseif not State.farm then
+            label.Text = "Next hive return: Waiting"
+        elseif State.phase == "Converting" then
+            label.Text = "Next hive return: Converting"
+        else
+            local left = math.max(0, math.ceil(timer.interval - timer.elapsed))
+            label.Text = string.format("Next hive return: %02d:%02d", math.floor(left / 60), left % 60)
+        end
+    end)
+end
+
 setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value)
     farmGeneration += 1
+    State.timedConversion.elapsed = 0
     resetBubbleTarget()
     clearIdlePatch()
     cancelConversionWorker()
@@ -1916,9 +1985,11 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                 statsMissingAt = statsMissingAt or os.clock()
                                 if os.clock() - statsMissingAt > 12 then error("Backpack stats unavailable") end
                                 task.wait(0.25)
-                            elseif current >= capacity then
+                            elseif current >= capacity or (State.timedConversion.enabled and State.timedConversion.elapsed >= State.timedConversion.interval) then
                                 statsMissingAt = nil
-                                farmStatus("Returning", "Backpack full - returning to hive")
+                                -- Snapshot this setting for the entire conversion cycle.
+                                local fullConversion = State.timedConversion.enabled
+                                farmStatus("Returning", current >= capacity and "Backpack full - returning to hive" or "5 minutes elapsed - returning to hive")
                                 local destination, reason = getHiveDestination()
                                 if not active() then return end
                                 if not destination then error(reason or "Claim a hive first") end
@@ -1930,13 +2001,17 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                 if remaining == nil then error("Backpack stats unavailable at hive") end
                                 local previous = remaining
                                 local lastProgress = os.clock()
-                                local startedConversion = conversionActive() or remaining <= 0
+                                -- Timed returns must start conversion even with an empty backpack.
+                                local startedConversion = conversionActive() or (not fullConversion and remaining <= 0)
                                 local requestDone = startedConversion
                                 local requestFailure
                                 local watchingConversion = true
                                 local zeroSince, lastBagLinkAt, sawBagLink = nil, nil, false
                                 local previousLinks
                                 local lastHoney
+                                local balloonPrevious = fullConversion and State.timedConversion.readBalloon() or nil
+                                local fullQuietSince
+                                local fullStartedAt = os.clock()
                                 local function bagFinished(now,zeroSince,lastBagLinkAt,links,sawBagLink,making)
                                     if not zeroSince or (links and links>0) then return false end
                                     local quiet=now-math.max(zeroSince,lastBagLinkAt or zeroSince)
@@ -1975,7 +2050,10 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                     local stats = Player:FindFirstChild("CoreStats")
                                     local honey = stats and stats:FindFirstChild("Honey")
                                     local honeyValue = honey and honey:IsA("ValueBase") and tostring(honey.Value) or nil
-                                    if honeyValue and lastHoney and honeyValue ~= lastHoney then lastProgress = now end
+                                    if honeyValue and lastHoney and honeyValue ~= lastHoney then
+                                        lastProgress = now
+                                        if fullConversion then startedConversion = true end
+                                    end
                                     lastHoney = honeyValue
                                     if pollen ~= nil and previous ~= nil and pollen ~= previous then
                                         lastProgress = now
@@ -1983,7 +2061,27 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                     end
                                     if pollen ~= nil then previous = pollen end
                                     if making then startedConversion = true end
-                                    if pollen ~= nil and pollen <= 0 then
+                                    if fullConversion then
+                                        local balloonPollen = State.timedConversion.readBalloon()
+                                        if balloonPollen ~= nil and balloonPrevious ~= nil and balloonPollen ~= balloonPrevious then
+                                            lastProgress = now
+                                            if balloonPollen < balloonPrevious then startedConversion = true end
+                                        end
+                                        balloonPrevious = balloonPollen
+                                        -- Wait for both sources and the native conversion state to settle.
+                                        -- If the amount is unavailable, require evidence of a conversion.
+                                        local empty = pollen ~= nil and pollen <= 0 and (balloonPollen == 0 or (balloonPollen == nil and startedConversion))
+                                        if empty and not making and not (links and links > 0) and (startedConversion or (requestDone and not requestFailure and now - fullStartedAt >= 3)) then
+                                            fullQuietSince = fullQuietSince or now
+                                            if now - fullQuietSince >= 1.5 and now - lastProgress >= 1.5 then break end
+                                        else
+                                            fullQuietSince = nil
+                                        end
+                                        if requestFailure and not startedConversion then error(requestFailure) end
+                                        if not startedConversion and now - fullStartedAt > 15 then error("Timed conversion not confirmed") end
+                                        if now - lastProgress > 90 then error("Timed conversion stalled") end
+                                        setStatus("Converting backpack and hive balloon")
+                                    elseif pollen ~= nil and pollen <= 0 then
                                         zeroSince = zeroSince or now
                                         -- Wait for bag-source links to clear, then allow time
                                         -- for the server's honey award and replication to settle.
@@ -2000,20 +2098,23 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                     else
                                         zeroSince = nil
                                     end
-                                    if startedConversion then
-                                        if not zeroSince then setStatus("Converting pollen at hive") end
-                                    elseif not zeroSince and requestDone and requestFailure then
-                                        error(requestFailure)
-                                    elseif not zeroSince and os.clock()-lastProgress > 15 then
-                                        error(requestDone and "Honey making did not start" or "Honey command stalled")
+                                    if not fullConversion then
+                                        if startedConversion then
+                                            if not zeroSince then setStatus("Converting pollen at hive") end
+                                        elseif not zeroSince and requestDone and requestFailure then
+                                            error(requestFailure)
+                                        elseif not zeroSince and os.clock()-lastProgress > 15 then
+                                            error(requestDone and "Honey making did not start" or "Honey command stalled")
+                                        end
+                                        if os.clock()-lastProgress > 90 then error("Conversion stalled") end
                                     end
-                                    if os.clock()-lastProgress > 90 then error("Conversion stalled") end
                                     task.wait(0.25)
                                 end
                                 watchingConversion = false
                                 if not active() then return end
                                 cancelConversionWorker()
                                 farmCycles += 1
+                                State.timedConversion.elapsed = 0
                                 cycleLabel.Text = "Cycles: " .. farmCycles
                                 zone = getField(name)
                                 if not zone then error("Selected field not visible") end
@@ -2880,312 +2981,115 @@ do
     end)
 end
 
--- Misc: opt-in, client-side field balloon diagnostics. No gameplay writes.
+-- Misc: opt-in, read-only honey benchmark. Off pauses; Reset starts a fresh sample.
 do
     local page = addTab("Misc", 6)
     local left, right = makeColumns(page)
-    heading(left, "VISUAL TOOLS", 1)
-    heading(right, "YOUR FIELD BALLOONS", 1)
-    local status = infoRow(left, "Balloon overlay: Off", 3)
-    local countLabel = infoRow(right, "Active: --", 2)
-    local avgLabel = infoRow(right, "Average pollen amp: --", 3)
-    local peakLabel = infoRow(right, "Highest pollen amp: --", 4)
-    local capLabel = infoRow(right, "At x100 cap: --", 5)
-    local relativeLabel = infoRow(right, "Relative tracking: --", 6)
-    infoRow(right, "Relative = since first seen", 7)
+    heading(left, "BENCHMARK TOOLS", 1)
+    heading(right, "HONEY TRACKER", 1)
+    local status = infoRow(left, "Tracker: Off", 4)
+    infoRow(left, "Off pauses the benchmark", 5)
+    local timeLabel = infoRow(right, "Time: 00:00:00", 2)
+    local gainLabel = infoRow(right, "Honey gained: 0", 3)
+    local rateLabel = infoRow(right, "Honey / hour: --", 4)
+    local minuteLabel = infoRow(right, "Honey / min: --", 5)
+    local balanceLabel = infoRow(right, "Current honey: --", 6)
 
-    local playerGui = Player:WaitForChild("PlayerGui")
-    local labels = {}
-    local baselines = {}
-    local diagnosticPrinted = false
+    local running = false
+    local totalGain, totalTime = 0, 0
+    local lastHoney, lastTime, balance
     local updateConnection
-    local elapsed = 0
-    local function removeLabel(model)
-        local record = labels[model]
-        if not record then return end
-        labels[model] = nil
-        record.gui:Destroy()
-    end
-    local function clearLabels()
-        for model in pairs(labels) do removeLabel(model) end
-    end
-    local function resetStats()
-        countLabel.Text = "Active: --"
-        avgLabel.Text = "Average pollen amp: --"
-        peakLabel.Text = "Highest pollen amp: --"
-        capLabel.Text = "At x100 cap: --"
-        relativeLabel.Text = "Relative tracking: --"
-    end
-    local function makeLabel(model, body)
-        local billboard = create("BillboardGui", {
-            Name = "BTH_BalloonMultiplier",
-            Adornee = body,
-            Size = UDim2.fromOffset(120, 40),
-            StudsOffsetWorldSpace = Vector3.new(0, body.Size.Y * 0.5 + 2, 0),
-            AlwaysOnTop = true,
-            MaxDistance = 300,
-            LightInfluence = 0,
-            ResetOnSpawn = false,
-            Parent = playerGui
-        })
-        local frame = create("Frame", {
-            Size = UDim2.fromScale(1, 1),
-            BackgroundColor3 = THEME.Background,
-            BackgroundTransparency = 0.12,
-            BorderSizePixel = 0,
-            Parent = billboard
-        }, 5)
-        addStroke(frame)
-        local mainText = create("TextLabel", {
-            Size = UDim2.new(1, 0, 0, 22),
-            BackgroundTransparency = 1,
-            Font = FONT_BOLD, TextSize = 16,
-            TextColor3 = THEME.Text,
-            Parent = frame
-        })
-        local subText = create("TextLabel", {
-            Position = UDim2.fromOffset(0, 22),
-            Size = UDim2.new(1, 0, 0, 16),
-            BackgroundTransparency = 1,
-            Font = FONT, TextSize = 11,
-            TextColor3 = THEME.Muted,
-            Parent = frame
-        })
-        local record = {gui = billboard, body = body, main = mainText, sub = subText}
-        labels[model] = record
-        return record
-    end
-    local function validMultiplier(value)
-        return type(value) == "number" and value >= 1 and value < math.huge
-    end
-    local function fmt(value)
-        if value >= 100000 then return string.format("%.2e", value) end
-        return string.format("%.2f", value):gsub("0+$", ""):gsub("%.$", "")
-    end
-    local function hitCount(raw)
-        -- Export: field balloon starts at 1; Electrocute multiplies by 1.5.
-        -- Do not claim an exact hit count if a different multiplier is observed.
-        local logHits = math.log(raw) / math.log(1.5)
-        local hits = math.floor(logHits + 0.5)
-        if math.abs(logHits - hits) < 0.0001 then return hits end
-        return nil
-    end
-    -- Capacity starts at 10000 in this export; Electrocute doubles it.
-    -- The visible capacity text is rounded, so changes are relative estimates only.
-    local suffixes = {"k", "M", "B", "T", "qd", "Qn", "Sx", "Sp", "Oc", "No", "De", "UDe", "DDe", "TdD", "QdD", "QnD", "SxD", "SpD", "OcD", "NoD", "Vgn", "UVg", "DVg", "TVg", "QdVg", "QnVg", "SxVg", "SpVg", "OcVg", "NoVg", "Tg"}
-    local scales = {[""] = 1}
-    for i, suffix in ipairs(suffixes) do scales[suffix:lower()] = 10 ^ (3 * i) end
-    local function readCapacity(body)
-        local attach = body:FindFirstChild("GuiAttach") or body:FindFirstChild("BillboardGui")
-        if not attach then return nil end
-        local root = attach
-        if attach:IsA("Attachment") then
-            root = attach:FindFirstChild("Gui") or attach:FindFirstChildWhichIsA("BillboardGui")
+    local updateElapsed = 0
+
+    local function readHoney()
+        local stats = Player:FindFirstChild("CoreStats")
+        local honey = stats and stats:FindFirstChild("Honey")
+        if not honey or not honey:IsA("ValueBase") then return nil end
+        if type(honey.Value) == "number" then
+            local n = honey.Value
+            if n >= 0 and n < math.huge then return n end
+            return nil
         end
-        if not root then return nil end
-        local bar = root:FindFirstChild("Bar", true)
-        local label = (bar and bar:FindFirstChild("TextLabel")) or root:FindFirstChild("BalloonPollen", true)
-        local function parse(text)
-            local tail = text:match("/([^/]+)$")
-            if not tail then return nil end
-            tail = tail:gsub(",", ""):gsub("%s", "")
-            local n = tonumber(tail)
-            if n and n > 0 and n < math.huge then return n end
-            local number, suffix = tail:match("^(%d+%.?%d*)(%a+)$")
-            local scale = suffix and scales[suffix:lower()]
-            local value = number and scale and tonumber(number) * scale
-            if value and value > 0 and value < math.huge then return value end
-        end
-        if label and label:IsA("TextLabel") then
-            local capacity = parse(label.Text)
-            if capacity then return capacity end
-        end
-        for _, obj in ipairs(root:GetDescendants()) do
-            if obj:IsA("TextLabel") then
-                local capacity = parse(obj.Text)
-                if capacity then return capacity end
-            end
-        end
+        return cleanNumber(honey.Value)
     end
-    local function doublingCount(ratio, tolerance)
-        if not validMultiplier(ratio) then return nil end
-        local n = math.log(ratio) / math.log(2)
-        local rounded = math.floor(n + 0.5)
-        if math.abs(n - rounded) <= tolerance then return rounded end
+
+    local suffixes = {"", "K", "M", "B", "T", "Qd", "Qn", "Sx", "Sp", "Oc", "No", "De"}
+    local function formatHoney(value)
+        local sign = value < 0 and "-" or ""
+        local n = math.abs(value)
+        if n < 1000 then return sign .. string.format("%.0f", n) end
+        local group = math.floor(math.log(n) / math.log(1000))
+        if group >= #suffixes then return string.format("%.3e", value) end
+        return sign .. string.format("%.2f", n / 1000 ^ group) .. suffixes[group + 1]
     end
-    local function readAmplification(model, body)
-        local raw = model:GetAttribute("PollenMultiplier")
-        if validMultiplier(raw) then return raw, "direct", hitCount(raw) end
-        local cap = model:GetAttribute("CapacityMultiplier")
-        if type(cap) == "number" then
-            local hits = doublingCount(cap / 10000, 0.0001)
-            if hits then return 1.5 ^ hits, "capacity attribute", hits end
-        end
-        local capacity = readCapacity(body)
-        if not capacity then return nil end
-        local base = baselines[model]
-        if not base then
-            base = capacity
-            baselines[model] = base
-        end
-        local hits = doublingCount(capacity / base, 0.025)
-        if not hits then return nil end
-        return 1.5 ^ hits, "relative", hits
+
+    local function render()
+        local t = math.floor(totalTime)
+        timeLabel.Text = string.format("Time: %02d:%02d:%02d", math.floor(t / 3600), math.floor(t / 60) % 60, t % 60)
+        gainLabel.Text = "Honey gained: " .. formatHoney(totalGain)
+        rateLabel.Text = "Honey / hour: " .. (totalTime > 0 and formatHoney(totalGain / totalTime * 3600) or "--")
+        minuteLabel.Text = "Honey / min: " .. (totalTime > 0 and formatHoney(totalGain / totalTime * 60) or "--")
+        balanceLabel.Text = "Current honey: " .. (balance ~= nil and formatHoney(balance) or "--")
+        gainLabel.TextColor3 = totalGain < 0 and THEME.Red or THEME.Text
     end
-    local function printDiagnostic(model, body)
-        if diagnosticPrinted then return end
-        diagnosticPrinted = true
-        print("[BTH] Balloon diagnostic: " .. model:GetFullName())
-        for _, object in ipairs({model, body}) do
-            local attrs = {}
-            for k, v in pairs(object:GetAttributes()) do
-                attrs[#attrs + 1] = k .. "=" .. tostring(v)
-            end
-            table.sort(attrs)
-            print("[BTH] " .. object.Name .. " attributes: " .. table.concat(attrs, "; "))
-        end
-        print("[BTH] Visible capacity: " .. tostring(readCapacity(body)))
-    end
-    local discovered = {}
-    local scanAt = 0
-    local function scanModels()
-        table.clear(discovered)
-        for _, model in ipairs(workspace:GetDescendants()) do
-            if model:IsA("Model") then
-                local kind = model:GetAttribute("ClientMotionKind")
-                local body = model:FindFirstChild("BalloonBody")
-                if kind == "FieldBalloon" or (body and model:FindFirstChild("PlayerName")) then
-                    discovered[model] = true
-                end
-            end
-        end
-        scanAt = os.clock() + 2
-    end
-    local function refresh()
-        local balloons = workspace:FindFirstChild("Balloons")
-        local folder = balloons and balloons:FindFirstChild("FieldBalloons")
-        local seen, candidates = {}, {}
-        local count, total, peak, capped, missing, owned, other, unknown = 0, 0, 0, 0, 0, 0, 0, 0
-        local relative, derived, observed = 0, 0, 0
-        if os.clock() >= scanAt then scanModels() end
-        for model in pairs(discovered) do
-            if model:IsDescendantOf(workspace) then candidates[model] = true
-            else discovered[model] = nil end
-        end
-        if folder then
-            for _, model in ipairs(folder:GetChildren()) do
-                if model:IsA("Model") then candidates[model] = true end
-            end
-        end
-        for model in pairs(candidates) do
-            local kind = model:GetAttribute("ClientMotionKind")
-            local raw = model:GetAttribute("PollenMultiplier")
-            local body = model:FindFirstChild("BalloonBody", true)
-            local owner = model:FindFirstChild("PlayerName")
-            local inFieldFolder = folder and model:IsDescendantOf(folder)
-            local parentName = model.Parent and model.Parent.Name:lower() or ""
-            local isField = kind == "FieldBalloon" or (kind == nil and
-                (inFieldFolder or parentName == "fieldballoons" or
-                    (validMultiplier(raw) and model:FindFirstChild("ZoneName") ~= nil)))
-            if isField and body and body:IsA("BasePart") then
-                if not owner or not owner:IsA("StringValue") then
-                    unknown = unknown + 1
-                elseif owner.Value ~= Player.Name then
-                    other = other + 1
-                else
-                    owned = owned + 1
-                    local raw, source, hits = readAmplification(model, body)
-                    if source ~= "direct" then printDiagnostic(model, body) end
-                    if validMultiplier(raw) then
-                        seen[model] = true
-                        local effective = math.min(raw, 100)
-                        local record = labels[model]
-                        if record and (record.body ~= body or not record.gui.Parent) then
-                            removeLabel(model)
-                            record = nil
-                        end
-                        record = record or makeLabel(model, body)
-                        record.gui.StudsOffsetWorldSpace = Vector3.new(0, body.Size.Y * 0.5 + 2, 0)
-                        if source == "relative" then
-                            record.main.Text = "~x" .. fmt(raw) .. " gain"
-                            record.main.TextColor3 = THEME.Muted
-                            record.sub.Text = tostring(hits) .. " hits since seen"
-                            relative = relative + 1
-                            if hits > 0 then observed = observed + 1 end
-                        else
-                            record.main.Text = (source == "direct" and "x" or "~x") .. fmt(effective) .. (raw >= 100 and " CAP" or "")
-                            record.main.TextColor3 = raw >= 100 and THEME.Green or THEME.Text
-                            local detail = hits and (tostring(hits) .. " hits") or "Hits unknown"
-                            if source ~= "direct" then detail = detail .. " (cap)"; derived = derived + 1 end
-                            if raw > 100 then detail = detail .. " | raw x" .. fmt(raw) end
-                            record.sub.Text = detail
-                            count = count + 1
-                            total = total + effective
-                            peak = math.max(peak, effective)
-                            if raw >= 100 then capped = capped + 1 end
-                        end
-                    else
-                        missing = missing + 1
-                    end
-                end
-            end
-        end
-        for model in pairs(labels) do
-            if not seen[model] then removeLabel(model) end
-        end
-        for model in pairs(baselines) do
-            if not candidates[model] then baselines[model] = nil end
-        end
-        relativeLabel.Text = string.format("Relative: %d | Changed: %d", relative, observed)
-        if owned == 0 then
-            status.Text = string.format("No owned field balloons | Other: %d | Unknown: %d", other, unknown)
-        elseif relative > 0 or missing > 0 then
-            status.Text = string.format("Direct/derived: %d | Relative: %d | Missing: %d", count, relative, missing)
-        elseif derived > 0 then
-            status.Text = string.format("On | %d capacity-derived", derived)
-        else
-            status.Text = folder and "Balloon overlay: On" or "On | Fallback detection"
-        end
-        countLabel.Text = string.format("Active: %d / %d", count, owned)
-        avgLabel.Text = count > 0 and ("Average pollen amp: x" .. fmt(total / count)) or "Average pollen amp: --"
-        peakLabel.Text = count > 0 and ("Highest pollen amp: x" .. fmt(peak)) or "Highest pollen amp: --"
-        capLabel.Text = count > 0 and string.format("At x100 cap: %d / %d", capped, count) or "At x100 cap: --"
-    end
-    local function stop()
-        if updateConnection then updateConnection:Disconnect(); updateConnection = nil end
-        elapsed = 0
-        scanAt = 0
-        table.clear(discovered)
-        table.clear(baselines)
-        diagnosticPrinted = false
-        clearLabels()
-    end
-    local function safeRefresh()
-        local ok, err = pcall(refresh)
-        if not ok then
-            clearLabels()
-            resetStats()
-            status.Text = "Balloon overlay: Data error"
-            warn("[BTH] Balloon overlay:", err)
-        end
-    end
-    makeToggle(left, "Balloon Multipliers", 2, function(enabled)
-        stop()
-        if not enabled then
-            resetStats()
-            status.Text = "Balloon overlay: Off"
+
+    local function sample()
+        local now, current = os.clock(), readHoney()
+        if current == nil then
+            status.Text = "Waiting for honey stat..."
+            status.TextColor3 = THEME.Muted
             return
         end
-        safeRefresh()
+        if lastHoney ~= nil and lastTime ~= nil then
+            totalGain = totalGain + current - lastHoney
+            totalTime = totalTime + math.max(0, now - lastTime)
+        end
+        lastHoney, lastTime, balance = current, now, current
+        status.Text = "Tracker: Recording"
+        status.TextColor3 = THEME.Green
+        render()
+    end
+
+    local function disconnectUpdate()
+        if updateConnection then updateConnection:Disconnect(); updateConnection = nil end
+        updateElapsed = 0
+    end
+
+    makeToggle(left, "Honey Tracker", 2, function(enabled)
+        disconnectUpdate()
+        if not enabled then
+            if running then sample() end
+            running = false
+            lastHoney, lastTime = nil, nil
+            status.Text = "Tracker: Paused"
+            status.TextColor3 = THEME.Muted
+            render()
+            return
+        end
+        running = true
+        lastHoney, lastTime = nil, nil
+        sample()
         updateConnection = RunService.Heartbeat:Connect(function(dt)
-            elapsed = elapsed + dt
-            if elapsed < 0.15 then return end
-            elapsed = 0
-            safeRefresh()
+            updateElapsed = updateElapsed + dt
+            if updateElapsed < 0.5 then return end
+            updateElapsed = 0
+            sample()
         end)
     end)
-    -- BillboardGuis live in PlayerGui, so explicitly clear them on hub destruction.
-    connect(gui.Destroying, stop)
+
+    makeButton(left, "Reset", 3, function()
+        totalGain, totalTime = 0, 0
+        lastHoney, lastTime = nil, nil
+        balance = readHoney()
+        if running then
+            sample()
+        else
+            status.Text = "Tracker: Off"
+            status.TextColor3 = THEME.Muted
+        end
+        render()
+    end)
+    connect(gui.Destroying, disconnectUpdate)
 end
 
 switchTab("Home")
@@ -3292,4 +3196,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.14] Successfully loaded!")
+print("[BTH Hub v1.6.16] Successfully loaded!")
