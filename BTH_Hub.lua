@@ -1,4 +1,4 @@
--- BTH Hub v1.6.32
+-- BTH Hub v1.6.33
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.32", 5)
+infoRow(homePanel, "BTH Hub v1.6.33", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -2237,48 +2237,57 @@ do
             end
         end)
     end
+    -- Match the native WindShrineGui.Confirm call. The server itself validates
+    -- inventory, cooldown, range and bee count. Avoid a blocking stat refresh.
+    local donationPending = false
     makeButton(left, "Donate 1 Enzyme", 3, function()
+        if donationPending then return end
         if busy or teleportBusy then result.Text = "Another action is still running."; return end
         if State.farm or State.dig then
             result.Text = "Turn off Auto Farm AND Auto Dig before donating."; return
         end
+        if not nearInteraction(shrine) then
+            result.Text = "Stand at the Wind Shrine first."; return
+        end
         busy = true
-        result.Text = "Checking shrine and inventory..."
+        donationPending = true
+        local stage = "loading network service"
+        local expired = false
+        local finished = false
+        local sent = false
+        result.Text = "Loading network service..."
+        -- A stalled require must not trap the UI or send a delayed donation.
+        task.delay(12, function()
+            if finished or not gui.Parent then return end
+            if not sent then
+                expired = true
+                finished = true
+                donationPending = false
+                busy = false
+                result.Text = "Timed out loading network service. No donation sent."
+            else
+                -- The server may have accepted this request. Do not allow replay.
+                result.Text = "Waiting for shrine response. Check inventory; do not retry while pending."
+            end
+        end)
         task.spawn(function()
-            local stage = "position check"
             local ok, err = pcall(function()
-                if not nearInteraction(shrine) then
-                    result.Text = "Not near the Wind Shrine. Walk onto its interaction circle."; return
+                local network = shared and shared:FindFirstChild("Network")
+                local eventsModule = network and network:FindFirstChild("Events")
+                if not eventsModule then result.Text = "Network service unavailable."; return end
+                local events = require(eventsModule)
+                if expired or not gui.Parent then return end
+                if not eventsModule:FindFirstChild("WindShrineDonation") then
+                    result.Text = "Shrine donation service not loaded. No donation sent."; return
                 end
-                stage = "game services"
-                local cache, events, statTools, now = getServices()
-                if not cache then result.Text = "Game services not ready."; return end
-                stage = "inventory check"
-                local stats = cache:Get()
-                if not stats or not stats.Eggs then result.Text = "Inventory not ready."; return end
-                local owned = tonumber(stats.Eggs.Enzymes) or 0
-                if owned < 1 then result.Text = "Not enough Enzymes (client inventory: " .. tostring(stats.Eggs.Enzymes) .. ")."; return end
-                local function donations(data)
-                    local info = data and data.WindShrine
-                    return tonumber(info and info.Donations and info.Donations.Enzymes) or 0
-                end
-                local before = donations(stats)
-                stage = "cooldown check"
-                local config = shared and shared:FindFirstChild("Config")
-                local cd = config and config:FindFirstChild("WindShrineCooldown")
-                if cd and cd:IsA("NumberValue") then
-                    local remaining = cd.Value - (now() - (statTools.GetLastCooldownTime(stats, "WindShrine") or 0))
-                    if remaining > 0 then result.Text = "Shrine cooldown: " .. math.ceil(remaining) .. "s remaining."; return end
-                end
-                if not gui.Parent then return end
                 if State.farm or State.dig or not nearInteraction(shrine) then
-                    result.Text = "Action canceled: disable farming and remain at the shrine."; return
+                    result.Text = "Action canceled: stay at the shrine with farming off."; return
                 end
                 stage = "donation request"
-                result.Text = "Sending one donation request..."
+                result.Text = "Sending one Enzyme donation..."
+                sent = true
                 local response = events.ClientCall("WindShrineDonation", "Enzymes", 1)
                 if not gui.Parent then return end
-                stage = "response check"
                 local lines = {}
                 if type(response) == "table" then
                     for _, line in ipairs(response) do
@@ -2287,27 +2296,17 @@ do
                 elseif type(response) == "string" then
                     table.insert(lines, response)
                 end
-                local message = #lines > 0 and table.concat(lines, "\n") or ("No shrine message (" .. typeof(response) .. ").")
+                local message = #lines > 0 and table.concat(lines, "\n") or ("No shrine message (" .. typeof(response) .. "). Check inventory and winds.")
                 result.Text = message
+                setStatus("Shrine response received")
                 print("[BTH] Shrine response:", message)
-                -- Confirm the server-recorded item donation, not just a returned message.
-                -- Never retry automatically, including on an ambiguous response.
-                for _ = 1, 20 do
-                    task.wait(0.25)
-                    if not gui.Parent then return end
-                    local current = type(cache.Peek) == "function" and cache:Peek() or cache:Get()
-                    if current and (donations(current) > before or (tonumber(current.Eggs and current.Eggs.Enzymes) or owned) < owned) then
-                        result.Text = "Donation recorded.\n" .. message
-                        setStatus("Shrine donation recorded")
-                        return
-                    end
-                end
-                result.Text = "Donation not confirmed.\n" .. message
-                setStatus("Shrine donation not confirmed")
             end)
+            if expired then return end
+            finished = true
+            donationPending = false
             busy = false
             if not ok and gui.Parent then
-                result.Text = "Failed at " .. stage .. ": " .. tostring(err)
+                result.Text = "Failed at " .. stage .. ": " .. tostring(err) .. (sent and "\nCheck inventory before retrying." or "")
                 setStatus("Shrine donation error")
                 warn("[BTH] Shrine failure at " .. stage .. ":", err)
             end
@@ -3089,4 +3088,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.32] Successfully loaded!")
+print("[BTH Hub v1.6.33] Successfully loaded!")
