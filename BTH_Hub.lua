@@ -1,4 +1,4 @@
--- BTH Hub v1.5.14
+-- BTH Hub v1.5.15
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,53 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.14", 5)
+infoRow(homePanel, "BTH Hub v1.5.15", 5)
+-- Independent anti-idle control. Never disable the game's own event connections.
+do
+    local enabled, busy = false, false
+    local nextAttempt = 0
+    local INTERVAL = 300
+    local status
+    local function sendActivity()
+        if not enabled or busy or not gui.Parent or os.clock() < nextAttempt then return end
+        busy = true
+        local ok, err = pcall(function()
+            local input = game:GetService("VirtualInputManager")
+            input:SendMouseButtonEvent(0, 0, 1, true, game, 0)
+            task.wait(0.05)
+            -- Always release the button, even if disabled during the wait.
+            input:SendMouseButtonEvent(0, 0, 1, false, game, 0)
+        end)
+        if not ok and enabled and gui.Parent then
+            ok, err = pcall(function()
+                local input = game:GetService("VirtualUser")
+                input:CaptureController()
+                input:ClickButton2(Vector2.new(0, 0))
+            end)
+        end
+        busy = false
+        if not enabled or not gui.Parent then return end
+        nextAttempt = os.clock() + (ok and INTERVAL or 60)
+        status.Text = ok and "Anti AFK: Input sent" or "Anti AFK: Input unavailable"
+        status.TextColor3 = ok and THEME.Green or THEME.Red
+        if not ok then warn("[BTH] Anti AFK:", err) end
+    end
+    heading(homePanel, "SESSION", 6)
+    local _, requestAntiIdle = makeToggle(homePanel, "Anti AFK", 7, function(value)
+        enabled = value
+        nextAttempt = os.clock() + (value and INTERVAL or 0)
+        status.Text = value and "Anti AFK: Waiting" or "Anti AFK: Off"
+        status.TextColor3 = THEME.Muted
+    end)
+    status = infoRow(homePanel, "Anti AFK: Off", 8)
+    task.spawn(function()
+        while gui.Parent do
+            if enabled then sendActivity() end
+            task.wait(1)
+        end
+    end)
+    requestAntiIdle(true)
+end
 -- Independent movement setting. Do not include it in Farming's master toggle.
 do
     local targetSpeed = 60
@@ -2925,4 +2971,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.14] Successfully loaded!")
+print("[BTH Hub v1.5.15] Successfully loaded!")
