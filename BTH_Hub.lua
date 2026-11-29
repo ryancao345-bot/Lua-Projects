@@ -1,4 +1,4 @@
--- BTH Hub v1.5.16
+-- BTH Hub v1.5.17
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.16", 5)
+infoRow(homePanel, "BTH Hub v1.5.17", 5)
 -- Independent anti-idle control. Never disable the game's own event connections.
 do
     local enabled, busy = false, false
@@ -1324,6 +1324,44 @@ local setESP, requestESP = makeToggle(farmLeft, "Token ESP", 6, function(value)
     end
 end)
 setESP(true)
+-- Optional consumable use: independent from Enable All to avoid accidental spending.
+do
+    local enabled = false
+    local nextUse = 0
+    local interval = 3
+    local payload = buffer.fromstring("BSRP\001\003\000\004\b\000\000\000Gumdrops\004\b\000\000\000Gumdrops\001")
+    local _, requestGumdrops
+    _, requestGumdrops = makeToggle(farmLeft, "Auto Gumdrops", 7, function(value)
+        enabled = value
+        if value then nextUse = os.clock() end
+    end)
+    connect(RunService.Heartbeat, function()
+        if not enabled or not gui.Parent then return end
+        local now = os.clock()
+        if now < nextUse then return end
+        -- Schedule from the actual attempt, with no catch-up bursts after lag.
+        nextUse = now + interval
+        local character = Player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not humanoid or humanoid.Health <= 0 then return end
+        local events = remote.Parent
+        local activeCommand = events and events:FindFirstChild("PlayerActivesCommand")
+        if not activeCommand then
+            requestGumdrops(false)
+            warn("[BTH] Auto Gumdrops: PlayerActivesCommand unavailable")
+            setStatus("Auto Gumdrops error: command unavailable")
+            return
+        end
+        local ok, err = pcall(function()
+            activeCommand:FireServer(payload)
+        end)
+        if not ok then
+            requestGumdrops(false)
+            warn("[BTH] Auto Gumdrops:", err)
+            setStatus("Auto Gumdrops send error")
+        end
+    end)
+end
 -- One lightweight scan shared by targeting and ESP; no separate full scans per pickup.
 task.spawn(function()
     while gui.Parent do
@@ -2994,4 +3032,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.16] Successfully loaded!")
+print("[BTH Hub v1.5.17] Successfully loaded!")
