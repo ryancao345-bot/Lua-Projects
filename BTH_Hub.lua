@@ -1,4 +1,4 @@
--- BTH Hub v1.6.25
+-- BTH Hub v1.6.26
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.25", 5)
+infoRow(homePanel, "BTH Hub v1.6.26", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -1061,79 +1061,9 @@ local function horizontalDistance(a, b)
     local d = a - b
     return Vector3.new(d.X, 0, d.Z).Magnitude
 end
--- Restrict targets to our own active field balloons, not other players' balloons.
--- Live CoverageCenter/CoverageRadius are preferred; older exports expose the
--- field balloon body and a default 20-stud capture radius instead.
-local coverage = {zone=nil, at=-math.huge, entries={}, count=0}
-function coverage.refresh(zone)
-    local now = os.clock()
-    if coverage.zone == zone and now - coverage.at < 0.08 then return end
-    coverage.zone, coverage.at, coverage.count = zone, now, 0
-    table.clear(coverage.entries)
-    if not zone then return end
-    local runtime = workspace:FindFirstChild("Runtime")
-    local balloons = runtime and runtime:FindFirstChild("Balloons") or workspace:FindFirstChild("Balloons")
-    local folder = balloons and balloons:FindFirstChild("FieldBalloons")
-    if not folder then return end
-    local idObject = zone:FindFirstChild("ID", true)
-    local zoneId = idObject and idObject:IsA("ValueBase") and tonumber(idObject.Value)
-        or tonumber(zone:GetAttribute("ID"))
-    for _, model in ipairs(folder:GetChildren()) do
-        if model:IsA("Model") then
-            local owner = model:FindFirstChild("PlayerName")
-            local zoneName = model:FindFirstChild("ZoneName")
-            local kind = model:GetAttribute("ClientMotionKind")
-            local coverageId = tonumber(model:GetAttribute("CoverageZoneId"))
-            local sameZone = zoneName and zoneName:IsA("StringValue") and zoneName.Value == zone.Name
-            if zoneId and coverageId then sameZone = zoneId == coverageId end
-            if owner and owner:IsA("StringValue") and owner.Value == Player.Name
-                and sameZone and (kind == nil or kind == "FieldBalloon") then
-                local center = model:GetAttribute("CoverageCenter")
-                local radius = model:GetAttribute("CoverageRadius")
-                local body = model:FindFirstChild("BalloonBody", true) or model.PrimaryPart
-                if typeof(center) ~= "Vector3" and body and body:IsA("BasePart") then center = body.Position end
-                if type(radius) ~= "number" then radius = 20 end
-                if typeof(center) == "Vector3" and radius > 0 and radius < math.huge then
-                    coverage.count += 1
-                    table.insert(coverage.entries, {model=model, center=center, radius=radius})
-                end
-            end
-        end
-    end
-end
-function coverage.contains(position, margin)
-    for _, entry in ipairs(coverage.entries) do
-        if entry.model.Parent and horizontalDistance(position, entry.center) <= math.max(0, entry.radius - (margin or 0)) then
-            return true
-        end
-    end
-    return false
-end
-function coverage.allowed(zone, position, margin)
-    coverage.refresh(zone)
-    return coverage.count == 0 or coverage.contains(position, margin)
-end
-function coverage.nearestCenter(zone, position)
-    local best, bestDistance = nil, math.huge
-    local half = zone.Size * 0.5
-    for _, entry in ipairs(coverage.entries) do
-        if entry.model.Parent then
-            local p = zone.CFrame:PointToObjectSpace(entry.center)
-            local target = zone.CFrame:PointToWorldSpace(Vector3.new(
-                math.clamp(p.X, -math.max(0, half.X-1), math.max(0, half.X-1)), 0,
-                math.clamp(p.Z, -math.max(0, half.Z-1), math.max(0, half.Z-1))))
-            local distance = horizontalDistance(position, target)
-            if distance < bestDistance and horizontalDistance(target, entry.center) <= math.max(0, entry.radius-2) then
-                best, bestDistance = target, distance
-            end
-        end
-    end
-    return best
-end
 local function eligibleBubble(record, zone, root)
     return bubblePresent(record) and inField(zone, record.origin)
         and math.abs(record.origin.Y - root.Position.Y) <= 18
-        and coverage.allowed(zone, record.origin, 2)
 end
 -- FlowerRegistry generates FP<zoneID>-<x>-<z> parts at 4-stud intervals.
 -- A full flower is 2.5 studs tall; depletion scales its height down to 0.05.
@@ -1457,7 +1387,6 @@ do
         local root=liveRoot()
         if not root then return false, "Character not ready" end
         if not inField(zone,root.Position) then return false, "Outside selected field" end
-        if not coverage.allowed(zone, root.Position, 2) then return false, "Outside own balloon coverage" end
         return true
     end
     idleStep=function(zone,root,now)
@@ -1576,7 +1505,6 @@ local function bestBubble(zone, root, now)
 end
 local function collectBubbleStep(zone, root, bubbleOnly)
     local now = os.clock()
-    coverage.refresh(zone)
     for record, expires in pairs(pendingBubbles) do
         if not bubblePresent(record) then
             pendingBubbles[record] = nil
@@ -1622,24 +1550,12 @@ local function collectBubbleStep(zone, root, bubbleOnly)
             bestDistance=bestDistance, progressAt=now}
         movementGoal = best.origin
         targetStatus.Text = "Target: " .. best.name
-    elseif coverage.count > 0 then
-        -- Do not roam for flowers or uncovered bubbles while balloons exist.
-        clearIdlePatch()
-        if coverage.contains(root.Position, 2) then
-            movementGoal = nil
-            targetStatus.Text = "Target: Waiting under balloon"
-        else
-            movementGoal = coverage.nearestCenter(zone, root.Position)
-            targetStatus.Text = movementGoal and "Target: Returning under balloon" or "Target: Waiting for coverage"
-        end
     elseif not bubbleOnly then
         local activity = idleStep(zone, root, now)
         targetStatus.Text = "Patch: " .. activity
     end
 end
 local function cleanupBubbles()
-    coverage.zone, coverage.at, coverage.count = nil, -math.huge, 0
-    table.clear(coverage.entries)
     table.clear(pendingBubbles)
     resetBubbleTarget()
     clearIdlePatch()
@@ -2941,4 +2857,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.25] Successfully loaded!")
+print("[BTH Hub v1.6.26] Successfully loaded!")
