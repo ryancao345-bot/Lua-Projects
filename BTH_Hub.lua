@@ -1,4 +1,4 @@
--- BTH Hub v1.5.15
+-- BTH Hub v1.5.16
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.15", 5)
+infoRow(homePanel, "BTH Hub v1.5.16", 5)
 -- Independent anti-idle control. Never disable the game's own event connections.
 do
     local enabled, busy = false, false
@@ -1090,6 +1090,9 @@ local isExcludedToken = (function()
         {icon="65867881", color=Color3.fromRGB(240,240,240)},
         {icon="65867881", color=Color3.fromRGB(237,219,76)},
     }
+    local redBoostIcons = {["1442859163"]=true}
+    local bombIcons = {["1442725244"]=true,["1442764904"]=true}
+    local redBombColor = Color3.fromRGB(248,73,40)
     local linkIcons = {}
     local function addIcon(set, value)
         local key = textureKey(value)
@@ -1112,6 +1115,8 @@ local isExcludedToken = (function()
         local progression = data and data:FindFirstChild("Progression")
         local buffs = progression and progression:FindFirstChild("Buffs")
         if buffs then
+            local redIcon = buffs:FindFirstChild("Red Boost Icon", true)
+            if redIcon and redIcon:IsA("Decal") then addIcon(redBoostIcons, redIcon.Texture) end
             for _, name in ipairs({"Haste", "Haste+"}) do
                 local icon = buffs:FindFirstChild(name .. " Icon", true)
                 if icon and icon:IsA("Decal") then addHaste(icon.Texture, icon.Color3) end
@@ -1132,6 +1137,13 @@ local isExcludedToken = (function()
         local icon = honey and honey:FindFirstChild("HoneyIcon", true)
         if icon and icon:IsA("Decal") then addIcon(honeyIcons, icon.Texture) end
         local collectibles = economy and economy:FindFirstChild("Collectibles")
+        local bomb = collectibles and collectibles:FindFirstChild("PollenBomb", true)
+        if bomb then
+            for _, name in ipairs({"Icon", "IconPlus"}) do
+                local decal = bomb:FindFirstChild(name)
+                if decal and decal:IsA("Decal") then addIcon(bombIcons, decal.Texture) end
+            end
+        end
         local link = collectibles and collectibles:FindFirstChild("Token Link")
         local linkIcon = link and link:FindFirstChild("Icon")
         if linkIcon and linkIcon:IsA("Decal") then addIcon(linkIcons, linkIcon.Texture) end
@@ -1152,6 +1164,8 @@ local isExcludedToken = (function()
         n = n:gsub("token$", ""):gsub("buff$", ""):gsub("ability$", ""):gsub("plus$", "")
         if n == "honey" or n == "honeygift" then return "Honey" end
         if n == "haste" then return "Haste" end
+        if n == "redboost" then return "RedBoost" end
+        if n == "redbomb" then return "RedBomb" end
         if n == "tokenlink" then return "Link" end
         return "Other"
     end
@@ -1161,10 +1175,13 @@ local isExcludedToken = (function()
     return function(record)
         local part = record.part
         local isOther, isLink, isHoney, isHaste = false,false,false,false
+        local isRedBoost, isRedBomb = false,false
         local function read(value, isSource)
             local kind = classify(value)
             if kind == "Honey" then isHoney=true
             elseif kind == "Haste" then isHaste=true
+            elseif kind == "RedBoost" then isRedBoost=true
+            elseif kind == "RedBomb" then isRedBomb=true
             elseif kind == "Link" then isLink=true
             elseif kind == "Other" and not isSource then isOther=true end
         end
@@ -1192,8 +1209,14 @@ local isExcludedToken = (function()
         if isLink then return false, "Token Link" end
         if isHoney then return true, "Honey metadata" end
         if isHaste then return true, "Haste metadata" end
+        if isRedBoost then return true, "Red Boost metadata" end
+        if isRedBomb then return true, "Red Bomb metadata" end
         for icon in pairs(icons) do
             if honeyIcons[icon] then return true, "Honey icon" end
+            if redBoostIcons[icon] then return true, "Red Boost icon" end
+            if bombIcons[icon] and sameColor(part.Color, redBombColor) then
+                return true, "Red Bomb icon/color"
+            end
             if hasteIcons[icon] and not isOther then return true, "Haste icon" end
         end
         -- A shared icon alone is insufficient: e.g. Focus and Rage may use it too.
@@ -2971,4 +2994,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.15] Successfully loaded!")
+print("[BTH Hub v1.5.16] Successfully loaded!")
