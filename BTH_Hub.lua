@@ -1,4 +1,4 @@
--- BTH Hub v1.6.16
+-- BTH Hub v1.6.17
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.16", 5)
+infoRow(homePanel, "BTH Hub v1.6.17", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -1837,7 +1837,7 @@ local function requestConversion(active)
 end
 
 -- Timed conversion is optional and never changes the Enable All switch.
-State.timedConversion = {enabled = false, elapsed = 0, interval = 300}
+State.timedConversion = {enabled = false, elapsed = 0, interval = 300, hiveWindow = 10}
 do
     local timer = State.timedConversion
     local label = infoRow(farmLeft, "Next hive return: Off", 8)
@@ -2012,6 +2012,7 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                 local balloonPrevious = fullConversion and State.timedConversion.readBalloon() or nil
                                 local fullQuietSince
                                 local fullStartedAt = os.clock()
+                                local fullConfirmedAt = startedConversion and fullStartedAt or nil
                                 local function bagFinished(now,zeroSince,lastBagLinkAt,links,sawBagLink,making)
                                     if not zeroSince or (links and links>0) then return false end
                                     local quiet=now-math.max(zeroSince,lastBagLinkAt or zeroSince)
@@ -2068,19 +2069,31 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                             if balloonPollen < balloonPrevious then startedConversion = true end
                                         end
                                         balloonPrevious = balloonPollen
-                                        -- Wait for both sources and the native conversion state to settle.
-                                        -- If the amount is unavailable, require evidence of a conversion.
-                                        local empty = pollen ~= nil and pollen <= 0 and (balloonPollen == 0 or (balloonPollen == nil and startedConversion))
-                                        if empty and not making and not (links and links > 0) and (startedConversion or (requestDone and not requestFailure and now - fullStartedAt >= 3)) then
+                                        -- Field balloons keep arriving even after leaving the field.
+                                        -- Bound the balloon-only dwell once conversion is confirmed;
+                                        -- do not reset this deadline when incoming pollen arrives.
+                                        if startedConversion then fullConfirmedAt = fullConfirmedAt or now end
+                                        local bagClear = pollen ~= nil and pollen <= 0 and not (links and links > 0)
+                                        local empty = bagClear and balloonPollen == 0
+                                        if empty and not making and (startedConversion or (requestDone and not requestFailure and now - fullStartedAt >= 3)) then
                                             fullQuietSince = fullQuietSince or now
                                             if now - fullQuietSince >= 1.5 and now - lastProgress >= 1.5 then break end
                                         else
                                             fullQuietSince = nil
                                         end
+                                        if bagClear and fullConfirmedAt and now - fullConfirmedAt >= State.timedConversion.hiveWindow then
+                                            setStatus("Timed conversion window complete")
+                                            break
+                                        end
                                         if requestFailure and not startedConversion then error(requestFailure) end
                                         if not startedConversion and now - fullStartedAt > 15 then error("Timed conversion not confirmed") end
-                                        if now - lastProgress > 90 then error("Timed conversion stalled") end
-                                        setStatus("Converting backpack and hive balloon")
+                                        if now - lastProgress > 90 or now - fullStartedAt > 120 then error("Timed conversion stalled") end
+                                        if fullConfirmedAt and bagClear then
+                                            local left = math.max(0, math.ceil(State.timedConversion.hiveWindow - (now - fullConfirmedAt)))
+                                            setStatus("Converting hive balloon (" .. tostring(left) .. "s max)")
+                                        else
+                                            setStatus("Converting backpack and hive balloon")
+                                        end
                                     elseif pollen ~= nil and pollen <= 0 then
                                         zeroSince = zeroSince or now
                                         -- Wait for bag-source links to clear, then allow time
@@ -3196,4 +3209,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.16] Successfully loaded!")
+print("[BTH Hub v1.6.17] Successfully loaded!")
