@@ -1,4 +1,4 @@
--- BTH Hub v1.6.23
+-- BTH Hub v1.6.24
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.23", 5)
+infoRow(homePanel, "BTH Hub v1.6.24", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -1870,93 +1870,8 @@ local function requestConversion(active)
     return ok, ok and nil or tostring(err)
 end
 
--- Timed conversion is optional and never changes the Enable All switch.
-State.timedConversion = {enabled = false, elapsed = 0, interval = 300, hiveWindow = 10}
-do
-    local timer = State.timedConversion
-    local label = infoRow(farmLeft, "Next hive return: Off", 8)
-    local cache, loading
-    local function loadCache()
-        if cache or loading then return end
-        loading = true
-        task.spawn(function()
-            local ok, result = pcall(function()
-                local rs = game:GetService("ReplicatedStorage")
-                local client = rs:FindFirstChild("Client")
-                local systems = client and client:FindFirstChild("Systems")
-                local module = systems and systems:FindFirstChild("ClientStatCache")
-                if module and module:IsA("ModuleScript") then return require(module) end
-            end)
-            if ok and type(result) == "table" and type(result.Peek) == "function" then cache = result end
-            loading = false
-        end)
-    end
-    -- Only read native hive-balloon data. No field balloon amplifier assumptions.
-    function timer.readBalloon()
-        local runtime = workspace:FindFirstChild("Runtime")
-        local function findModel(root)
-            local folder = root and root:FindFirstChild("HiveBalloons")
-            return folder and folder:FindFirstChild("HiveBalloon_" .. Player.UserId)
-        end
-        local model = findModel(runtime and runtime:FindFirstChild("Balloons"))
-            or findModel(workspace:FindFirstChild("Balloons"))
-        local amount = model and cleanNumber(model:GetAttribute("HiveBalloonPollenExact"))
-        if amount ~= nil then return amount end
-        if cache then
-            local ok, stats = pcall(function() return cache:Peek() end)
-            if ok and type(stats) == "table" then
-                local balloon = stats.HiveBalloon
-                if type(balloon) == "table" then
-                    return cleanNumber(balloon.PollenExact) or cleanNumber(balloon.Pollen)
-                elseif balloon == nil and not model and type(stats.Totals) == "table" then
-                    -- completeHiveBalloon removes both the stat and the visual.
-                    -- Require initialized cache and absence of the model; the
-                    -- caller still requires stable native idle before departing.
-                    return 0
-                end
-            end
-        end
-        return nil -- unavailable, not proof of an empty balloon
-    end
-    -- Native cumulative pollen actually awarded at the hive (not honey balance).
-    -- It increases on completed conversion, even if incoming balloons refill the hive.
-    function timer.readConverted()
-        if not cache then loadCache(); return nil end
-        local ok, stats = pcall(function() return cache:Peek() end)
-        local totals = ok and type(stats) == "table" and stats.Totals
-        local pollen = type(totals) == "table" and totals.Pollen
-        return type(pollen) == "table" and cleanNumber(pollen.ConvertedAtHive) or nil
-    end
-    makeToggle(farmLeft, "Timed Conversion (5 min)", 7, function(value)
-        timer.enabled = value
-        timer.elapsed = 0
-        if value then loadCache() end
-    end)
-    local displayElapsed = 0
-    connect(RunService.Heartbeat, function(dt)
-        if not gui.Parent then return end
-        if timer.enabled and State.farm and State.dig and State.phase == "Farming" then
-            timer.elapsed = math.min(timer.interval, timer.elapsed + dt)
-        end
-        displayElapsed += dt
-        if displayElapsed < 0.25 then return end
-        displayElapsed = 0
-        if not timer.enabled then
-            label.Text = "Next hive return: Off"
-        elseif not State.farm then
-            label.Text = "Next hive return: Waiting"
-        elseif State.phase == "Converting" then
-            label.Text = "Next hive return: Converting"
-        else
-            local left = math.max(0, math.ceil(timer.interval - timer.elapsed))
-            label.Text = string.format("Next hive return: %02d:%02d", math.floor(left / 60), left % 60)
-        end
-    end)
-end
-
 setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value)
     farmGeneration += 1
-    State.timedConversion.elapsed = 0
     resetBubbleTarget()
     clearIdlePatch()
     cancelConversionWorker()
@@ -2035,11 +1950,9 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                 statsMissingAt = statsMissingAt or os.clock()
                                 if os.clock() - statsMissingAt > 12 then error("Backpack stats unavailable") end
                                 task.wait(0.25)
-                            elseif current >= capacity or (State.timedConversion.enabled and State.timedConversion.elapsed >= State.timedConversion.interval) then
+                            elseif current >= capacity then
                                 statsMissingAt = nil
-                                -- Snapshot this setting for the entire conversion cycle.
-                                local fullConversion = State.timedConversion.enabled
-                                farmStatus("Returning", current >= capacity and "Backpack full - returning to hive" or "5 minutes elapsed - returning to hive")
+                                farmStatus("Returning", "Backpack full - returning to hive")
                                 local destination, reason = getHiveDestination()
                                 if not active() then return end
                                 if not destination then error(reason or "Claim a hive first") end
@@ -2051,27 +1964,13 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                 if remaining == nil then error("Backpack stats unavailable at hive") end
                                 local previous = remaining
                                 local lastProgress = os.clock()
-                                -- Timed returns must start conversion even with an empty backpack.
-                                local startedConversion = conversionActive() or (not fullConversion and remaining <= 0)
+                                local startedConversion = conversionActive() or remaining <= 0
                                 local requestDone = startedConversion
                                 local requestFailure
                                 local watchingConversion = true
                                 local zeroSince, lastBagLinkAt, sawBagLink = nil, nil, false
                                 local previousLinks
                                 local lastHoney
-                                local balloonPrevious = fullConversion and State.timedConversion.readBalloon() or nil
-                                -- Snapshot the arrival load before asking bees to convert.
-                                local arrivalLoad = fullConversion and balloonPrevious ~= nil and (remaining + balloonPrevious) or nil
-                                local convertedAtStart = fullConversion and State.timedConversion.readConverted() or nil
-                                local convertedPrevious = convertedAtStart
-                                local convertedGain = 0
-                                local fullConfirmedAt -- only actual cumulative conversion awards
-                                local watchdogReported = false
-                                local nativeEmptySince
-                                local sawMaking = conversionActive()
-                                if fullConversion then
-                                    print("[BTH] Hive conversion arrival:", "bag", remaining, "balloon", balloonPrevious, "converted total", convertedAtStart)
-                                end
                                 local function bagFinished(now,zeroSince,lastBagLinkAt,links,sawBagLink,making)
                                     if not zeroSince or (links and links>0) then return false end
                                     local quiet=now-math.max(zeroSince,lastBagLinkAt or zeroSince)
@@ -2112,7 +2011,6 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                     local honeyValue = honey and honey:IsA("ValueBase") and tostring(honey.Value) or nil
                                     if honeyValue and lastHoney and honeyValue ~= lastHoney then
                                         lastProgress = now
-                                        if fullConversion then startedConversion = true end
                                     end
                                     lastHoney = honeyValue
                                     if pollen ~= nil and previous ~= nil and pollen ~= previous then
@@ -2120,67 +2018,8 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                         if pollen < previous then startedConversion = true end
                                     end
                                     if pollen ~= nil then previous = pollen end
-                                    if making then startedConversion = true; sawMaking = true end
-                                    if fullConversion then
-                                        local balloonPollen = State.timedConversion.readBalloon()
-                                        if balloonPollen ~= nil and balloonPrevious ~= nil and balloonPollen ~= balloonPrevious then
-                                            lastProgress = now
-                                            if balloonPollen < balloonPrevious then startedConversion = true end
-                                        end
-                                        balloonPrevious = balloonPollen
-                                        local totalConverted = State.timedConversion.readConverted()
-                                        if totalConverted ~= nil then
-                                            if convertedPrevious ~= nil and totalConverted > convertedPrevious then
-                                                fullConfirmedAt = fullConfirmedAt or now
-                                                startedConversion = true
-                                                convertedGain += totalConverted - convertedPrevious
-                                            end
-                                            convertedPrevious = totalConverted
-                                        end
-                                        -- A generic honey award can come from field effects.
-                                        -- Never use it as proof that the hive has paid out.
-                                        local bagClear = pollen ~= nil and pollen <= 0 and not (links and links > 0)
-                                        -- Completed pollen, not current balloon balance, is the
-                                        -- primary goal. New incoming balloons do not raise it.
-                                        if bagClear and fullConfirmedAt and arrivalLoad ~= nil and arrivalLoad > 0 and convertedAtStart ~= nil and convertedGain >= arrivalLoad * (1 - 1e-12) then
-                                            print("[BTH] Hive conversion complete: arrival target", arrivalLoad, "converted", convertedGain)
-                                            setStatus("Arrival pollen converted")
-                                            break
-                                        end
-                                        -- The server destroys an emptied hive balloon and clears its
-                                        -- cache entry. Confirm empty and idle over several samples,
-                                        -- including when the cumulative stat is stale or rounded.
-                                        if bagClear and balloonPollen == 0 and not making and
-                                            (sawMaking or fullConfirmedAt or (requestDone and not requestFailure)) then
-                                            nativeEmptySince = nativeEmptySince or now
-                                            if now - nativeEmptySince >= 1.5 then
-                                                print("[BTH] Hive conversion complete: native empty and idle")
-                                                setStatus("Hive conversion complete")
-                                                break
-                                            end
-                                        else
-                                            nativeEmptySince = nil
-                                        end
-                                        -- The watchdog is diagnostic only. It must NEVER cause
-                                        -- a field return, even after the first genuine payout.
-                                        if fullConfirmedAt and not watchdogReported and now - fullConfirmedAt >= State.timedConversion.hiveWindow then
-                                            watchdogReported = true
-                                            warn("[BTH] Hive conversion still pending after watchdog:", "arrival", arrivalLoad, "converted", convertedGain, "total", totalConverted, "balloon", balloonPollen, "bag", pollen, "making", making)
-                                        end
-                                        if requestFailure and not fullConfirmedAt and not making then error(requestFailure) end
-                                        -- Never leave with unconfirmed pollen just because a timer
-                                        -- expired. Report a genuine idle stall instead of hanging.
-                                        if not making and not nativeEmptySince and now - lastProgress > 90 then
-                                            error("Hive conversion stalled: check balloon and backpack; no confirmed completion")
-                                        end
-                                        if fullConfirmedAt then
-                                            setStatus(watchdogReported and "Waiting for confirmed completion" or "Converting arrival pollen")
-                                        elseif sawMaking and arrivalLoad == nil then
-                                            setStatus("Converting - arrival balloon data unavailable")
-                                        else
-                                            setStatus("Waiting for first conversion payout")
-                                        end
-                                    elseif pollen ~= nil and pollen <= 0 then
+                                    if making then startedConversion = true end
+                                    if pollen ~= nil and pollen <= 0 then
                                         zeroSince = zeroSince or now
                                         -- Wait for bag-source links to clear, then allow time
                                         -- for the server's honey award and replication to settle.
@@ -2197,23 +2036,20 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                                     else
                                         zeroSince = nil
                                     end
-                                    if not fullConversion then
-                                        if startedConversion then
-                                            if not zeroSince then setStatus("Converting pollen at hive") end
-                                        elseif not zeroSince and requestDone and requestFailure then
-                                            error(requestFailure)
-                                        elseif not zeroSince and os.clock()-lastProgress > 15 then
-                                            error(requestDone and "Honey making did not start" or "Honey command stalled")
-                                        end
-                                        if os.clock()-lastProgress > 90 then error("Conversion stalled") end
+                                    if startedConversion then
+                                        if not zeroSince then setStatus("Converting pollen at hive") end
+                                    elseif not zeroSince and requestDone and requestFailure then
+                                        error(requestFailure)
+                                    elseif not zeroSince and os.clock()-lastProgress > 15 then
+                                        error(requestDone and "Honey making did not start" or "Honey command stalled")
                                     end
+                                    if os.clock()-lastProgress > 90 then error("Conversion stalled") end
                                     task.wait(0.25)
                                 end
                                 watchingConversion = false
                                 if not active() then return end
                                 cancelConversionWorker()
                                 farmCycles += 1
-                                State.timedConversion.elapsed = 0
                                 cycleLabel.Text = "Cycles: " .. farmCycles
                                 zone = getField(name)
                                 if not zone then error("Selected field not visible") end
@@ -3295,4 +3131,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.23] Successfully loaded!")
+print("[BTH Hub v1.6.24] Successfully loaded!")
