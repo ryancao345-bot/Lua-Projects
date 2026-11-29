@@ -1,4 +1,4 @@
--- BTH Hub v1.5.10
+-- BTH Hub v1.5.11
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.5.10", 5)
+infoRow(homePanel, "BTH Hub v1.5.11", 5)
 -- Independent movement setting. Do not include it in Farming's master toggle.
 do
     local targetSpeed = 60
@@ -903,6 +903,7 @@ local function liveToken(record)
     return tokenVisualPresent(record) and not record.retired and visibleDecal(record.part)
 end
 local tokenScanLabel = infoRow(farmRight, "Detected: --", 8)
+infoRow(farmRight, "Excluded: 0 | F8: Debug", 9).Name = "BTH_FilterCount"
 local tokenFolders = {}
 local nextFolderScan = 0
 local fallbackCandidates = {}
@@ -985,45 +986,139 @@ local function refreshBubbles(zone)
 end
 -- Explicit exclusions shared by movement targeting and ESP.
 -- Honey Gift, Honey Gift+ and Honey Gift++ produce Honey item tokens.
-local function isExcludedToken(record)
-    local part = record.part
+local isExcludedToken = (function()
     local function normalized(value)
         return tostring(value or ""):lower():gsub("[^%w]", "")
     end
-    local function excludedName(value)
-        return value == "honey" or value == "honeytoken" or value == "honeygift"
-            or value == "haste" or value == "hastetoken" or value == "hastebuff"
-            or value == "hasteability" or value == "buffhaste" or value == "abilityhaste"
-            or value == "tokenhaste" or value == "beeabilityhaste" or value == "hastetokenability"
+    local function textureKey(value)
+        local text = tostring(value or ""):lower():gsub("%s", "")
+        if text == "" then return nil end
+        return text:match("[?&]id=(%d+)") or text:match("rbxassetid://(%d+)")
+            or text:match("^%d+$") or text
     end
-    local function namedSharedBuff(value)
-        return value == "proxybonus" or value == "splintertrap" or value == "rage"
-            or value == "pollenboost" or value == "coconuthastesurge"
-            or value == "tokenlink"
+    local honeyIcons = {["1472135114"]=true}
+    local hasteIcons = {["2594635926"]=true}
+    local sharedHaste = {
+        {icon="65867881", color=Color3.fromRGB(240,240,240)},
+        {icon="65867881", color=Color3.fromRGB(237,219,76)},
+    }
+    local linkIcons = {}
+    local function addIcon(set, value)
+        local key = textureKey(value)
+        if key then set[key] = true end
     end
-    local identifiedOtherBuff = false
-    local function checkName(value)
-        local name = normalized(value)
-        if namedSharedBuff(name) then identifiedOtherBuff = true end
-        return excludedName(name)
-    end
-    if checkName(record.name) or checkName(part.Name) then return true end
-    for _, key in ipairs({"DebugName", "DebugSource", "DebugType", "AbilityName", "Buff", "TokenType", "TokenName", "Type"}) do
-        if checkName(part:GetAttribute(key)) then return true end
-    end
-    -- Some live builds omit the buff name or use generic names such as Buff.
-    -- Fall back to the exported Haste icon and alternate Haste UI icon.
-    -- The older icon is shared: retain explicitly identified non-Haste buffs.
-    for _, child in ipairs(part:GetChildren()) do
-        if child:IsA("Decal") then
-            local texture = child.Texture
-            local icon = texture:match("[?&]id=(%d+)") or texture:match("(%d+)%D*$")
-            if icon == "1472135114" or icon == "2594635926" then return true end
-            if icon == "65867881" and not identifiedOtherBuff then return true end
+    local function addHaste(value, color)
+        local key = textureKey(value)
+        if not key then return end
+        if color then
+            sharedHaste[#sharedHaste+1] = {icon=key, color=color}
+        else
+            hasteIcons[key] = true
         end
     end
-    return false
-end
+    -- Resolve the current replicated definitions, rather than assuming the old
+    -- export's icon IDs are still in use. No server requests or hooks are used.
+    task.spawn(function()
+        local rs = game:GetService("ReplicatedStorage")
+        local data = rs:FindFirstChild("Game")
+        local progression = data and data:FindFirstChild("Progression")
+        local buffs = progression and progression:FindFirstChild("Buffs")
+        if buffs then
+            for _, name in ipairs({"Haste", "Haste+"}) do
+                local icon = buffs:FindFirstChild(name .. " Icon", true)
+                if icon and icon:IsA("Decal") then addHaste(icon.Texture, icon.Color3) end
+            end
+            if buffs:IsA("ModuleScript") then
+                pcall(function()
+                    local defs = require(buffs)
+                    for _, name in ipairs({"Haste", "Haste+"}) do
+                        local def = defs.Get(name)
+                        if def then addHaste(def.Icon, def.Color) end
+                    end
+                end)
+            end
+        end
+        local economy = data and data:FindFirstChild("ItemsAndEconomy")
+        local packages = economy and economy:FindFirstChild("ItemPackages")
+        local honey = packages and packages:FindFirstChild("Honey")
+        local icon = honey and honey:FindFirstChild("HoneyIcon", true)
+        if icon and icon:IsA("Decal") then addIcon(honeyIcons, icon.Texture) end
+        local collectibles = economy and economy:FindFirstChild("Collectibles")
+        local link = collectibles and collectibles:FindFirstChild("Token Link")
+        local linkIcon = link and link:FindFirstChild("Icon")
+        if linkIcon and linkIcon:IsA("Decal") then addIcon(linkIcons, linkIcon.Texture) end
+    end)
+    local generic = {buff=true,buffs=true,item=true,ability=true,token=true,collectible=true,unknown=true}
+    local identityKeys = {debugname=true,debugtype=true,debugitemtype=true,debugitemcategory=true,
+        abilityname=true,ability=true,buff=true,buffname=true,tokentype=true,tokenname=true,
+        collectibletype=true,collectiblename=true,itemtype=true,itemcategory=true,category=true,type=true}
+    local sourceKeys = {debugsource=true,source=true,visiblesource=true,abilitysource=true}
+    local function classify(value)
+        local n = normalized(value)
+        if n == "" or generic[n] or n:match("^collectible%d+$") or n:match("^token%d+$") or n:match("^%d+$") then return nil end
+        if n == "tokenlink" or n == "tokenlinktoken" or n == "tokenlinkability" then return "Link" end
+        -- Accept the exact ability names, including UI prefixes/suffixes and + variants.
+        for _, prefix in ipairs({"beeability", "collectible", "ability", "buff", "token"}) do
+            if n:sub(1,#prefix) == prefix then n=n:sub(#prefix+1); break end
+        end
+        n = n:gsub("token$", ""):gsub("buff$", ""):gsub("ability$", ""):gsub("plus$", "")
+        if n == "honey" or n == "honeygift" then return "Honey" end
+        if n == "haste" then return "Haste" end
+        if n == "tokenlink" then return "Link" end
+        return "Other"
+    end
+    local function sameColor(a,b)
+        return a and b and math.abs(a.R-b.R)<0.04 and math.abs(a.G-b.G)<0.04 and math.abs(a.B-b.B)<0.04
+    end
+    return function(record)
+        local part = record.part
+        local isOther, isLink, isHoney, isHaste = false,false,false,false
+        local function read(value, isSource)
+            local kind = classify(value)
+            if kind == "Honey" then isHoney=true
+            elseif kind == "Haste" then isHaste=true
+            elseif kind == "Link" then isLink=true
+            elseif kind == "Other" and not isSource then isOther=true end
+        end
+        read(record.name, part:GetAttribute("DebugName") == nil and record.name == part.Name)
+        read(part.Name, true)
+        for key, value in pairs(part:GetAttributes()) do
+            local n = normalized(key)
+            if identityKeys[n] then read(value, false)
+            elseif sourceKeys[n] then read(value, true) end
+        end
+        local icons = {}
+        for _, child in ipairs(part:GetDescendants()) do
+            if child:IsA("Decal") or child:IsA("Texture") then
+                local key = textureKey(child.Texture)
+                if key then icons[key]=true end
+            elseif child:IsA("StringValue") then
+                local n = normalized(child.Name)
+                if identityKeys[n] or n == "name" then read(child.Value,false)
+                elseif sourceKeys[n] then read(child.Value,true) end
+            end
+        end
+        -- Explicit link identity wins; link visuals remain independently prioritized.
+        for icon in pairs(icons) do if linkIcons[icon] then isLink=true end end
+        record.isLink = isLink
+        if isLink then return false, "Token Link" end
+        if isHoney then return true, "Honey metadata" end
+        if isHaste then return true, "Haste metadata" end
+        for icon in pairs(icons) do
+            if honeyIcons[icon] then return true, "Honey icon" end
+            if hasteIcons[icon] and not isOther then return true, "Haste icon" end
+        end
+        -- A shared icon alone is insufficient: e.g. Focus and Rage may use it too.
+        if not isOther then
+            for _, sig in ipairs(sharedHaste) do
+                if icons[sig.icon] and sameColor(part.Color, sig.color) then
+                    return true, "Haste icon/color"
+                end
+            end
+        end
+        return false, "Eligible"
+    end
+end)()
 local function ignoredToken(record, now)
     return record.excluded == true or now < (record.retryAt or 0)
 end
@@ -1049,7 +1144,7 @@ local function refreshTokens()
             tokenRecords[part] = record
         end
         record.name = tostring(part:GetAttribute("DebugName") or part.Name)
-        record.excluded = isExcludedToken(record)
+        record.excluded, record.exclusionReason = isExcludedToken(record)
         if part.Position.Y - record.origin.Y > 0.65 then record.retired = true end
         if espEnabled and not ignoredToken(record, now) and tokenVisualPresent(record) then
             ensureBox(record)
@@ -1063,11 +1158,13 @@ local function refreshTokens()
         end
     end
     for _, part in ipairs(fallbackCandidates) do consider(part, false) end
-    local total, fieldCount = 0, 0
+    local total, fieldCount, excludedCount = 0, 0, 0
     local zone = selectedField and getField(selectedField)
     for part, record in pairs(tokenRecords) do
         if not tokenVisualPresent(record) then
             removeRecord(part)
+        elseif liveToken(record) and record.excluded then
+            excludedCount = excludedCount + 1
         elseif liveToken(record) and not ignoredToken(record, now) then
             total = total + 1
             if zone and inField(zone, record.origin) then fieldCount = fieldCount + 1 end
@@ -1075,7 +1172,40 @@ local function refreshTokens()
     end
     local bubbles = refreshBubbles(zone)
     tokenScanLabel.Text = string.format("Tokens: %d | Field: %d | Bubbles: %d", total, fieldCount, bubbles)
+    local label = farmRight:FindFirstChild("BTH_FilterCount", true)
+    if label then label.Text = string.format("Excluded: %d | F8: Debug", excludedCount) end
 end
+-- Optional snapshot only: F8 prints a compact report without changing game state.
+connect(UIS.InputBegan, function(input, processed)
+    if processed or input.KeyCode ~= Enum.KeyCode.F8 then return end
+    pcall(refreshTokens)
+    local seen, count = {}, 0
+    print("[BTH] Token filter snapshot (visible tokens)")
+    for _, record in pairs(tokenRecords) do
+        if tokenVisualPresent(record) then
+            local part = record.part
+            local fields, images = {}, {}
+            for key,value in pairs(part:GetAttributes()) do
+                local n = key:lower()
+                if not n:find("id",1,true) and (type(value)=="string" or type(value)=="boolean") then
+                    fields[#fields+1] = key .. "=" .. tostring(value):sub(1,100)
+                end
+            end
+            for _, child in ipairs(part:GetDescendants()) do
+                if child:IsA("Decal") or child:IsA("Texture") then images[#images+1] = child.Texture end
+            end
+            table.sort(fields); table.sort(images)
+            local color = part.Color
+            local signature = string.format("%s | %s | RGB %d,%d,%d | %s | %s", tostring(record.name):sub(1,100),
+                tostring(record.exclusionReason), math.floor(color.R*255+0.5), math.floor(color.G*255+0.5),
+                math.floor(color.B*255+0.5), table.concat(fields, ";"), table.concat(images, ";"))
+            if not seen[signature] and count < 40 then
+                seen[signature] = true; count = count + 1; print("[BTH] " .. signature)
+            end
+        end
+    end
+    print("[BTH] Snapshot finished: " .. count .. " unique signatures")
+end)
 local setESP, requestESP = makeToggle(farmLeft, "Token ESP", 6, function(value)
     espEnabled = value
     if not value then
@@ -1126,7 +1256,7 @@ local function eligibleTarget(record, zone, root)
 end
 local function tokenPriority(record)
     if record.kind == "bubble" then return 1 end
-    if record.name:lower():gsub("[^%w]", "") == "tokenlink" then return 2 end
+    if record.isLink or record.name:lower():gsub("[^%w]", "") == "tokenlink" then return 2 end
     return 1
 end
 -- FlowerRegistry generates FP<zoneID>-<x>-<z> parts at 4-stud intervals.
@@ -2705,4 +2835,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.5.10] Successfully loaded!")
+print("[BTH Hub v1.5.11] Successfully loaded!")
