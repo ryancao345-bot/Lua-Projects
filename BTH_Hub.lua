@@ -1,4 +1,4 @@
--- BTH Hub v1.6.33
+-- BTH Hub v1.6.34
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.33", 5)
+infoRow(homePanel, "BTH Hub v1.6.34", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -520,13 +520,11 @@ do
         end)
         if not ok then
             if gui.Parent then button.Text = "  Copy Hive - retry"; setStatus("Hive data unavailable - retry") end
-            warn("[BTH] Copy Hive:", report)
         elseif gui.Parent then
-            print(report)
             local clipboard = setclipboard or toclipboard
             local copied = type(clipboard) == "function" and pcall(clipboard, report)
-            button.Text = copied and ("  Copied " .. count .. " bees!") or ("  Printed " .. count .. " bees (F9)")
-            setStatus(copied and "Hive copied and printed" or "Hive printed; clipboard unavailable")
+            button.Text = copied and ("  Copied " .. count .. " bees!") or "  Copy failed - retry"
+            setStatus(copied and "Hive copied" or "Clipboard unavailable - hive not copied")
         end
         copying = false
         task.delay(3, function()
@@ -562,7 +560,6 @@ do
         nextAttempt = os.clock() + (ok and INTERVAL or 60)
         status.Text = ok and "Anti AFK: Input sent" or "Anti AFK: Input unavailable"
         status.TextColor3 = ok and THEME.Green or THEME.Red
-        if not ok then warn("[BTH] Anti AFK:", err) end
     end
     heading(homePanel, "SESSION", 7)
     local _, requestAntiIdle = makeToggle(homePanel, "Anti AFK", 8, function(value)
@@ -720,7 +717,6 @@ do
             local checked, allowed, reason = pcall(canDigFarm)
             if not checked then
                 local detail = tostring(allowed)
-                if detail ~= lastCheckError then warn("[BTH] Auto Dig eligibility:", detail) end
                 lastCheckError = detail
                 return "Check error - " .. detail:gsub("^.-:%d+: ", ""):sub(1, 90), THEME.Red
             end
@@ -736,7 +732,6 @@ do
                 modeLabel.Text = "Mode: Idle"
                 setStatus("Auto Dig error")
             end
-            warn("[BTH] Auto Dig:", err)
             return "Send error: " .. digError:gsub("^.-:%d+: ", ""):sub(1, 90), THEME.Red
         end
         digError = nil
@@ -1049,7 +1044,6 @@ task.spawn(function()
             end)
             if not ok then
                 bubbleScanLabel.Text = "Bubble detection error"
-                warn("[BTH] Bubble refresh:", err)
             end
         else
             bubbleScanLabel.Text = "Bubbles: --"
@@ -1738,7 +1732,6 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
     local locked, lockError = pcall(lockMovement)
     if not locked then
         finishFarm(ticket, "Movement lock error")
-        warn("[BTH] Movement lock:", lockError)
         return
     end
     digError = nil
@@ -1817,7 +1810,6 @@ setFarmVisual, requestFarm = makeToggle(farmLeft, "Auto Farm", 5, function(value
                     if not enabled() then return end
                     if active() then
                         if not ok then
-                            warn("[BTH] Auto Farm:", failure)
                             finishFarm(ticket, "Farm error: " .. tostring(failure):gsub("^.-:%d+: ", ""))
                         else
                             finishFarm(ticket, "Auto Farm stopped")
@@ -1948,7 +1940,6 @@ makeButton(tpLeft, "Teleport to Hive", 2, function()
         teleportBusy = false
         if not ok and gui.Parent then
             setStatus("Hive teleport error")
-            warn("[BTH] Hive teleport:", err)
         end
     end)
 end)
@@ -2099,7 +2090,6 @@ do
             teleportBusy = false
             if not ok and gui.Parent then
                 setStatus("Shop teleport error")
-                warn("[BTH] Shop teleport:",err)
             end
         end)
     end
@@ -2183,7 +2173,7 @@ do
                 end
             end)
             teleportBusy = false
-            if not ok and gui.Parent then setStatus(spec.label .. " teleport failed"); warn("[BTH] Boost teleport:", err) end
+            if not ok and gui.Parent then setStatus(spec.label .. " teleport failed") end
         end)
     end
     makeButton(left, "Teleport to Wind Shrine", 2, function() teleportBoost(shrine) end)
@@ -2233,7 +2223,6 @@ do
             busy = false
             if not ok and gui.Parent then
                 label.Text = "Request not confirmed. Check inventory and buffs before retrying."
-                warn("[BTH] " .. spec.label .. ":", err)
             end
         end)
     end
@@ -2299,7 +2288,6 @@ do
                 local message = #lines > 0 and table.concat(lines, "\n") or ("No shrine message (" .. typeof(response) .. "). Check inventory and winds.")
                 result.Text = message
                 setStatus("Shrine response received")
-                print("[BTH] Shrine response:", message)
             end)
             if expired then return end
             finished = true
@@ -2308,7 +2296,6 @@ do
             if not ok and gui.Parent then
                 result.Text = "Failed at " .. stage .. ": " .. tostring(err) .. (sent and "\nCheck inventory before retrying." or "")
                 setStatus("Shrine donation error")
-                warn("[BTH] Shrine failure at " .. stage .. ":", err)
             end
         end)
     end)
@@ -2867,7 +2854,7 @@ do
         objects=nil; initialScanDone=true
         while gui.Parent do
             local ok,err=pcall(update)
-            if not ok then status.Text="Tracker error - live data unavailable"; status.TextColor3=THEME.Red; warn("[BTH] Vicious tracker:",err) end
+            if not ok then status.Text="Tracker error - live data unavailable"; status.TextColor3=THEME.Red end
             task.wait(0.5)
         end
     end)
@@ -3088,4 +3075,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.33] Successfully loaded!")
+print("[BTH Hub v1.6.34] Successfully loaded!")
