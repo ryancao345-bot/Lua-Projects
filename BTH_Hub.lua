@@ -1,4 +1,4 @@
--- BTH Hub v1.6.10
+-- BTH Hub v1.6.11
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.10", 5)
+infoRow(homePanel, "BTH Hub v1.6.11", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -3443,6 +3443,174 @@ do
     end)
 end
 
+-- Misc: opt-in, client-side field balloon diagnostics. No gameplay writes.
+do
+    local page = addTab("Misc", 6)
+    local left, right = makeColumns(page)
+    heading(left, "VISUAL TOOLS", 1)
+    heading(right, "YOUR FIELD BALLOONS", 1)
+    local status = infoRow(left, "Balloon overlay: Off", 3)
+    local countLabel = infoRow(right, "Active: --", 2)
+    local avgLabel = infoRow(right, "Average pollen amp: --", 3)
+    local peakLabel = infoRow(right, "Highest pollen amp: --", 4)
+    local capLabel = infoRow(right, "At x100 cap: --", 5)
+    infoRow(right, "Assigned amp; not actual pollen gain", 6)
+
+    local playerGui = Player:WaitForChild("PlayerGui")
+    local labels = {}
+    local updateConnection
+    local elapsed = 0
+    local function removeLabel(model)
+        local record = labels[model]
+        if not record then return end
+        labels[model] = nil
+        record.gui:Destroy()
+    end
+    local function clearLabels()
+        for model in pairs(labels) do removeLabel(model) end
+    end
+    local function resetStats()
+        countLabel.Text = "Active: --"
+        avgLabel.Text = "Average pollen amp: --"
+        peakLabel.Text = "Highest pollen amp: --"
+        capLabel.Text = "At x100 cap: --"
+    end
+    local function makeLabel(model, body)
+        local billboard = create("BillboardGui", {
+            Name = "BTH_BalloonMultiplier",
+            Adornee = body,
+            Size = UDim2.fromOffset(120, 40),
+            StudsOffsetWorldSpace = Vector3.new(0, body.Size.Y * 0.5 + 2, 0),
+            AlwaysOnTop = true,
+            MaxDistance = 300,
+            LightInfluence = 0,
+            ResetOnSpawn = false,
+            Parent = playerGui
+        })
+        local frame = create("Frame", {
+            Size = UDim2.fromScale(1, 1),
+            BackgroundColor3 = THEME.Background,
+            BackgroundTransparency = 0.12,
+            BorderSizePixel = 0,
+            Parent = billboard
+        }, 5)
+        addStroke(frame)
+        local mainText = create("TextLabel", {
+            Size = UDim2.new(1, 0, 0, 22),
+            BackgroundTransparency = 1,
+            Font = FONT_BOLD, TextSize = 16,
+            TextColor3 = THEME.Text,
+            Parent = frame
+        })
+        local subText = create("TextLabel", {
+            Position = UDim2.fromOffset(0, 22),
+            Size = UDim2.new(1, 0, 0, 16),
+            BackgroundTransparency = 1,
+            Font = FONT, TextSize = 11,
+            TextColor3 = THEME.Muted,
+            Parent = frame
+        })
+        local record = {gui = billboard, body = body, main = mainText, sub = subText}
+        labels[model] = record
+        return record
+    end
+    local function validMultiplier(value)
+        return type(value) == "number" and value >= 1 and value < math.huge
+    end
+    local function fmt(value)
+        if value >= 100000 then return string.format("%.2e", value) end
+        return string.format("%.2f", value):gsub("0+$", ""):gsub("%.$", "")
+    end
+    local function hitCount(raw)
+        -- Export: field balloon starts at 1; Electrocute multiplies by 1.5.
+        -- Do not claim an exact hit count if a different multiplier is observed.
+        local logHits = math.log(raw) / math.log(1.5)
+        local hits = math.floor(logHits + 0.5)
+        if math.abs(logHits - hits) < 0.0001 then return hits end
+        return nil
+    end
+    local function refresh()
+        local balloons = workspace:FindFirstChild("Balloons")
+        local folder = balloons and balloons:FindFirstChild("FieldBalloons")
+        local seen = {}
+        local count, total, peak, capped, missing = 0, 0, 0, 0, 0
+        if folder then
+            for _, model in ipairs(folder:GetChildren()) do
+                local owner = model:FindFirstChild("PlayerName")
+                local body = model:FindFirstChild("BalloonBody")
+                if model:IsA("Model") and owner and owner:IsA("StringValue")
+                    and owner.Value == Player.Name and body and body:IsA("BasePart")
+                    and model:GetAttribute("ClientMotionKind") == "FieldBalloon" then
+                    local raw = model:GetAttribute("PollenMultiplier")
+                    if validMultiplier(raw) then
+                        seen[model] = true
+                        local effective = math.min(raw, 100)
+                        local record = labels[model]
+                        if record and (record.body ~= body or not record.gui.Parent) then
+                            removeLabel(model)
+                            record = nil
+                        end
+                        record = record or makeLabel(model, body)
+                        record.gui.StudsOffsetWorldSpace = Vector3.new(0, body.Size.Y * 0.5 + 2, 0)
+                        record.main.Text = "x" .. fmt(effective) .. (raw >= 100 and " CAP" or "")
+                        record.main.TextColor3 = raw >= 100 and THEME.Green or THEME.Text
+                        local hits = hitCount(raw)
+                        local detail = hits and (tostring(hits) .. " hits") or "Hits unknown"
+                        if raw > 100 then detail = detail .. " | raw x" .. fmt(raw) end
+                        record.sub.Text = detail
+                        count = count + 1
+                        total = total + effective
+                        peak = math.max(peak, effective)
+                        if raw >= 100 then capped = capped + 1 end
+                    else
+                        missing = missing + 1
+                    end
+                end
+            end
+        end
+        for model in pairs(labels) do
+            if not seen[model] then removeLabel(model) end
+        end
+        status.Text = not folder and "Waiting for field balloons"
+            or (missing > 0 and string.format("On | %d without amp data", missing) or "Balloon overlay: On")
+        countLabel.Text = string.format("Active: %d", count)
+        avgLabel.Text = count > 0 and ("Average pollen amp: x" .. fmt(total / count)) or "Average pollen amp: --"
+        peakLabel.Text = count > 0 and ("Highest pollen amp: x" .. fmt(peak)) or "Highest pollen amp: --"
+        capLabel.Text = count > 0 and string.format("At x100 cap: %d / %d", capped, count) or "At x100 cap: --"
+    end
+    local function stop()
+        if updateConnection then updateConnection:Disconnect(); updateConnection = nil end
+        elapsed = 0
+        clearLabels()
+    end
+    local function safeRefresh()
+        local ok, err = pcall(refresh)
+        if not ok then
+            clearLabels()
+            resetStats()
+            status.Text = "Balloon overlay: Data error"
+            warn("[BTH] Balloon overlay:", err)
+        end
+    end
+    makeToggle(left, "Balloon Multipliers", 2, function(enabled)
+        stop()
+        if not enabled then
+            resetStats()
+            status.Text = "Balloon overlay: Off"
+            return
+        end
+        safeRefresh()
+        updateConnection = RunService.Heartbeat:Connect(function(dt)
+            elapsed = elapsed + dt
+            if elapsed < 0.15 then return end
+            elapsed = 0
+            safeRefresh()
+        end)
+    end)
+    -- BillboardGuis live in PlayerGui, so explicitly clear them on hub destruction.
+    connect(gui.Destroying, stop)
+end
+
 switchTab("Home")
 local started = os.clock()
 task.spawn(function()
@@ -3547,4 +3715,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.10] Successfully loaded!")
+print("[BTH Hub v1.6.11] Successfully loaded!")
