@@ -1,4 +1,4 @@
--- BTH Hub v1.6.26
+-- BTH Hub v1.6.27
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.26", 5)
+infoRow(homePanel, "BTH Hub v1.6.27", 5)
 -- Read-only hive export. No remote calls, movement or changes to the hive.
 do
     local function formatHive(hive)
@@ -2115,6 +2115,136 @@ do
     end
 end
 
+-- Boosting shortcuts: normal shrine donation checks and live interaction platforms.
+do
+    local page = addTab("Boosting", 7)
+    local left, right = makeColumns(page)
+    heading(left, "WIND SHRINE", 1)
+    heading(right, "FIELD BOOSTS", 1)
+    local rs = game:GetService("ReplicatedStorage")
+    local shared = rs:FindFirstChild("Shared")
+    local core = shared and shared:FindFirstChild("Core")
+    local busy = false
+    local function shrinePart()
+        local npcs = workspace:FindFirstChild("NPCs")
+        local shrine = npcs and npcs:FindFirstChild("Wind Shrine")
+        local part = shrine and (shrine:FindFirstChild("Circle") or shrine:FindFirstChild("Platform") or shrine:FindFirstChild("Stage"))
+        if part and part:IsA("BasePart") then return part end
+    end
+    local function marketPart()
+        local toys = workspace:FindFirstChild("Toys")
+        local market = toys and toys:FindFirstChild("Boost Market")
+        local part = market and market:FindFirstChild("Platform")
+        if part and part:IsA("BasePart") then return part end
+    end
+    local function teleportBoost(partFinder, label)
+        if State.farm or State.dig then setStatus("Disable Auto Farm and Auto Dig first"); return end
+        if teleportBusy or busy then return end
+        teleportBusy = true
+        task.spawn(function()
+            local ok, err = pcall(function()
+                local root, part = liveRoot(), partFinder()
+                if not root then setStatus("Character not ready"); return end
+                if not part then setStatus(label .. " platform unavailable"); return end
+                local hum = root.Parent:FindFirstChildOfClass("Humanoid")
+                local stand = (hum and hum.HipHeight or 2) + root.Size.Y * 0.5 + 0.2
+                local params = RaycastParams.new()
+                params.FilterType = Enum.RaycastFilterType.Exclude
+                params.FilterDescendantsInstances = {root.Parent}
+                params.RespectCanCollide = true
+                params.IgnoreWater = true
+                local hit = workspace:Raycast(part.Position + Vector3.new(0, 6, 0), Vector3.new(0, -24, 0), params)
+                if not hit or hit.Normal.Y < 0.5 then setStatus("No safe standing surface at " .. label); return end
+                local target = hit.Position + Vector3.new(0, stand, 0)
+                if not gui.Parent or State.farm or State.dig then return end
+                root.CFrame = CFrame.new(target)
+                root.AssemblyLinearVelocity = Vector3.zero
+                task.wait(0.5)
+                if gui.Parent then
+                    setStatus(root.Parent and (root.Position - target).Magnitude <= 10 and ("Reached " .. label) or (label .. " movement not confirmed"))
+                end
+            end)
+            teleportBusy = false
+            if not ok and gui.Parent then setStatus(label .. " teleport failed"); warn("[BTH] Boost teleport:", err) end
+        end)
+    end
+    makeButton(left, "Teleport to Wind Shrine", 2, function() teleportBoost(shrinePart, "Wind Shrine") end)
+    makeButton(right, "Teleport to Boost Market", 2, function() teleportBoost(marketPart, "Boost Market") end)
+    local row = create("Frame", {Size=UDim2.new(1,0,0,34), LayoutOrder=3, BackgroundColor3=THEME.Control, Parent=left}, 4)
+    create("TextLabel", {Size=UDim2.new(0.38,-8,1,0), Position=UDim2.fromOffset(8,0), BackgroundTransparency=1, Text="Enzymes", TextSize=12, Font=FONT, TextColor3=THEME.Text, TextXAlignment=Enum.TextXAlignment.Left, Parent=row})
+    local amountBox = create("TextBox", {Size=UDim2.new(0.62,-8,0,24), Position=UDim2.new(0.38,0,0.5,-12), BackgroundColor3=THEME.Background, Text="", PlaceholderText="Amount", ClearTextOnFocus=false, TextSize=12, Font=FONT, TextColor3=THEME.Text, Parent=row}, 4)
+    local function getStats()
+        local client = rs:FindFirstChild("Client")
+        local systems = client and client:FindFirstChild("Systems")
+        local cache = systems and systems:FindFirstChild("ClientStatCache")
+        if not cache then return nil end
+        local m = require(cache)
+        return (type(m.Peek)=="function" and m:Peek()) or m:Get()
+    end
+    local function maxWindAmount(favor)
+        -- Server score = 500*n + 35*n + 0.08*min(favor+5000+500*n, 10M).
+        -- At the x15 threshold the favor cap is necessarily saturated.
+        local n = math.max(1, math.ceil((10^(14/1.35)-800000-10)/535))
+        local function stacks(q)
+            local score = 535*q + math.min(math.max(0,favor)+5000+500*q,10000000)*0.08
+            return math.clamp(1+math.floor(math.log10(score+10)*1.35),1,15)
+        end
+        while stacks(n)<15 do n += 1 end
+        return n
+    end
+    local result = create("TextLabel", {Size=UDim2.new(1,0,0,100), LayoutOrder=6, BackgroundTransparency=1, Text="Enter an amount or fill the calculated x15 amount. Donation only works at the shrine.", TextSize=11, Font=FONT, TextColor3=THEME.Muted, TextWrapped=true, TextXAlignment=Enum.TextXAlignment.Left, TextYAlignment=Enum.TextYAlignment.Top, Parent=left})
+    makeButton(left, "Fill x15 Winds Amount", 4, function()
+        if busy then return end
+        local n = maxWindAmount(0)
+        amountBox.Text = string.format("%.0f", n)
+        result.Text = "Calculated x15 amount: " .. amountBox.Text .. " Enzymes. No items spent yet. Special shrine rewards can replace winds."
+    end)
+    makeButton(left, "Donate Enzymes", 5, function()
+        if busy or teleportBusy then return end
+        if State.farm or State.dig then setStatus("Disable Auto Farm and Auto Dig first"); return end
+        local amount = tonumber((amountBox.Text:gsub(",", ""):gsub("%s", "")))
+        if not amount or amount ~= amount or amount < 1 or amount > 100000000000 or amount ~= math.floor(amount) then
+            result.Text = "Enter a valid whole number of Enzymes."; return
+        end
+        local root, part = liveRoot(), shrinePart()
+        if not root or not part or (root.Position - part.Position).Magnitude > 35 then
+            result.Text = "Stand at the Wind Shrine before donating."; return
+        end
+        busy = true
+        task.spawn(function()
+            local ok, err = pcall(function()
+                local stats = getStats()
+                local owned = stats and stats.Eggs and tonumber(stats.Eggs.Enzymes or 0)
+                if not owned or owned < amount then result.Text = "Not enough Enzymes (or inventory unavailable)."; return end
+                local config = shared and shared:FindFirstChild("Config")
+                local cooldown = config and config:FindFirstChild("WindShrineCooldown")
+                if not cooldown or not core then result.Text = "Shrine cooldown data unavailable."; return end
+                local statTools = require(core:WaitForChild("StatTools"))
+                local osTime = require(core:WaitForChild("OsTime"))
+                local remaining = cooldown.Value - (osTime() - (statTools.GetLastCooldownTime(stats,"WindShrine") or 0))
+                if remaining > 0 then result.Text = "Shrine cooldown: " .. math.ceil(remaining) .. "s remaining."; return end
+                root, part = liveRoot(), shrinePart()
+                if not gui.Parent or not root or not part or (root.Position-part.Position).Magnitude > 35 or State.farm or State.dig then return end
+                local events = require(shared:WaitForChild("Network"):WaitForChild("Events"))
+                result.Text = "Donating " .. string.format("%.0f",amount) .. " Enzymes..."
+                local response = events.ClientCall("WindShrineDonation", "Enzymes", amount)
+                if not gui.Parent then return end
+                if type(response)=="table" then
+                    local lines = {}
+                    for _, line in ipairs(response) do if type(line)=="string" then table.insert(lines,line) end end
+                    result.Text = #lines>0 and table.concat(lines,"\n") or "Donation response received; check shrine rewards."
+                else
+                    result.Text = "No confirmed shrine response. Check inventory before trying again."
+                end
+                setStatus("Shrine donation request finished")
+            end)
+            busy = false
+            if not ok and gui.Parent then result.Text = "Donation not confirmed. Check inventory before retrying."; warn("[BTH] Shrine donation:", err) end
+        end)
+    end)
+    create("TextLabel", {Size=UDim2.new(1,0,0,62), LayoutOrder=3, BackgroundTransparency=1, Text="Use the normal market interface after teleporting. Disable farming before using either shortcut.", TextSize=11, Font=FONT, TextColor3=THEME.Muted, TextWrapped=true, TextXAlignment=Enum.TextXAlignment.Left, TextYAlignment=Enum.TextYAlignment.Top, Parent=right})
+end
+
 -- Read-only Puffshroom tracker. No changes to farming or master toggles.
 do
     local page = addTab("Puffshrooms", 4)
@@ -2857,4 +2987,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.26] Successfully loaded!")
+print("[BTH Hub v1.6.27] Successfully loaded!")
