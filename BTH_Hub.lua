@@ -1,4 +1,4 @@
--- BTH Hub v1.6.6
+-- BTH Hub v1.6.7
 local Player = game:GetService("Players").LocalPlayer
 local CoreGui = game:GetService("CoreGui")
 local UIS = game:GetService("UserInputService")
@@ -450,7 +450,7 @@ heading(homePanel, "OVERVIEW", 1)
 infoRow(homePanel, "Welcome, " .. Player.DisplayName, 2)
 local sessionLabel = infoRow(homePanel, "Session Time: 00:00:00", 3)
 local modeLabel = infoRow(homePanel, "Mode: Idle", 4)
-infoRow(homePanel, "BTH Hub v1.6.6", 5)
+infoRow(homePanel, "BTH Hub v1.6.7", 5)
 -- Independent anti-idle control. Never disable the game's own event connections.
 do
     local enabled, busy = false, false
@@ -920,6 +920,7 @@ local tokenRecords = {}
 local bubbleRecords = {}
 local tokenTarget
 local tokenGoal
+local pendingPickups = {} -- confirmation happens in the background, never while standing still
 local idlePatch = {zone=nil, target=nil, scanAt=0, checkAt=0, flowers={}, grid={}, deadline=0, fallback=nil, moveAt=0, settledAt=nil}
 local tokenStatus = infoRow(farmRight, "Token: --", 8)
 local espEnabled = true
@@ -1848,16 +1849,28 @@ end
 -- A failed pickup must not keep the farmer orbiting long-lived mob loot.
 -- Keep the record for its retry/lifetime state, but hide ignored token ESP.
 local function deferFailedPickup(record, now)
+    pendingPickups[record] = nil
     record.failures = (record.failures or 0) + 1
     record.retryAt = record.failures >= 2 and math.huge or now + 12
     removeBox(record)
-    resetTokenTarget()
+    if tokenTarget and tokenTarget.record == record then resetTokenTarget() end
+end
+-- Exported native pickup radii are normally 4 studs for tokens and 8 for
+-- bubbles. Use smaller arrival radii to leave room for replication latency.
+local function pickupArrivalRadius(record)
+    return record.kind == "bubble" and 4.0 or 2.0
 end
 local function bestPickup(zone,root,now)
     local best,bestDistance,bestPriority=nil,math.huge,-1
     local function consider(record)
-        if now < (record.retryAt or 0) or not eligibleTarget(record,zone,root) then return end
+        if pendingPickups[record] or now < (record.retryAt or 0) or not eligibleTarget(record,zone,root) then return end
         local distance=horizontalDistance(root.Position,record.origin)
+        -- Nearby objects are already in natural pickup range; consider them
+        -- passed together instead of assigning each its own stopping point.
+        if distance <= pickupArrivalRadius(record) then
+            pendingPickups[record] = now + 1.4
+            return
+        end
         local priority=tokenPriority(record)
         if priority>bestPriority or (priority==bestPriority and distance<bestDistance) then
             best,bestDistance,bestPriority=record,distance,priority
@@ -1867,76 +1880,71 @@ local function bestPickup(zone,root,now)
     for _,record in pairs(bubbleRecords) do consider(record) end
     return best,bestDistance,bestPriority
 end
-local function shouldSwitchPickup(currentPriority,currentDistance,newPriority,newDistance,arrived)
+local function shouldSwitchPickup(currentPriority,currentDistance,newPriority,newDistance)
     if newPriority>currentPriority then return true end
-    return not arrived and newPriority==currentPriority
+    return newPriority==currentPriority
         and currentDistance-newDistance>=5 and newDistance<=currentDistance*0.6
 end
-local function collectStep(zone, root)
+local function collectStep(zone, root, pickupOnly)
     local now = os.clock()
-    local best,bestDistance,bestPriority=bestPickup(zone,root,now)
-    if tokenTarget and best and best~=tokenTarget.record then
-        local current=tokenTarget.record
-        local distance=horizontalDistance(root.Position,current.origin)
-        if shouldSwitchPickup(tokenPriority(current),distance,bestPriority,bestDistance,tokenTarget.arrived) then
-            resetTokenTarget()
+    -- Do not stop to wait for the server/visual to acknowledge a pickup.
+    -- Preserve anti-stuck behavior for genuinely uncollected objects.
+    for record, expires in pairs(pendingPickups) do
+        local present
+        if record.kind == "bubble" then present = bubblePresent(record)
+        else present = liveToken(record) and not record.excluded end
+        if not present then
+            pendingPickups[record] = nil
+        elseif now >= expires then
+            deferFailedPickup(record, now)
         end
     end
     if tokenTarget then
         local r = tokenTarget.record
         if not eligibleTarget(r, zone, root) then
             resetTokenTarget()
-        elseif now >= tokenTarget.deadline then
-            deferFailedPickup(r, now)
         else
             local distance = horizontalDistance(root.Position, r.origin)
-            local target = tokenTarget
-            -- Arrival hysteresis prevents jitter from repeatedly resetting the timer.
-            if distance <= 1.5 or (target.arrived and distance <= 2.25) then
-                tokenGoal = nil
-                target.arrived = target.arrived or now
-                target.progressAt = now
-                if now - target.arrived >= 1.4 then
-                    deferFailedPickup(r, now)
-                end
-            else
-                if target.arrived then
-                    target.arrived = nil
-                    target.bestDistance = distance
-                    target.progressAt = now
-                elseif distance <= target.bestDistance - 0.6 then
-                    target.bestDistance = distance
-                    target.progressAt = now
-                end
-                -- Circling or walking into an obstacle is not progress.
-                if now - target.progressAt >= 2 then
-                    deferFailedPickup(r, now)
-                else
-                    tokenGoal = r.origin
-                end
+            if distance <= pickupArrivalRadius(r) then
+                pendingPickups[r] = now + 1.4
+                resetTokenTarget()
+            elseif now >= tokenTarget.deadline then
+                deferFailedPickup(r, now)
+            elseif distance <= tokenTarget.bestDistance - 0.6 then
+                tokenTarget.bestDistance = distance
+                tokenTarget.progressAt = now
+            elseif now - tokenTarget.progressAt >= 2 then
+                deferFailedPickup(r, now)
             end
-            if tokenTarget then return end
         end
     end
-    -- The old target may have been retired during this step. Re-evaluate only
-    -- when the cached best was that target (or is no longer eligible).
-    if best and (now<(best.retryAt or 0) or not eligibleTarget(best,zone,root)) then
-        best,bestDistance,bestPriority=bestPickup(zone,root,now)
+    local best,bestDistance,bestPriority=bestPickup(zone,root,now)
+    if tokenTarget and best and best~=tokenTarget.record then
+        local current=tokenTarget.record
+        local distance=horizontalDistance(root.Position,current.origin)
+        if shouldSwitchPickup(tokenPriority(current),distance,bestPriority,bestDistance) then
+            resetTokenTarget()
+        end
+    end
+    if tokenTarget then
+        tokenGoal = tokenTarget.record.origin
+        return
     end
     if best then
         clearIdlePatch()
         local humanoid = root.Parent:FindFirstChildOfClass("Humanoid")
         local speed = humanoid and math.max(humanoid.WalkSpeed, 4) or 16
-        tokenTarget = {record=best, deadline=now + math.clamp(bestDistance / speed * 2 + 2, 3, 20),
+        tokenTarget = {record=best, zone=zone, deadline=now + math.clamp(bestDistance / speed * 2 + 2, 3, 20),
             bestDistance=bestDistance, progressAt=now}
         tokenGoal = best.origin
         tokenStatus.Text = best.kind == "bubble" and "Target: Bubble" or ("Token: " .. best.name)
-    else
+    elseif not pickupOnly then
         local activity = idleStep(zone, root, now)
         tokenStatus.Text = "Patch: " .. activity
     end
 end
 local function cleanupTokens()
+    table.clear(pendingPickups)
     resetTokenTarget()
     clearIdlePatch()
     table.clear(idlePatch.flowers)
@@ -1951,7 +1959,7 @@ local function cleanupTokens()
 end
 
 local function farmStatus(phase, message)
-    if phase ~= "Farming" then resetTokenTarget(); clearIdlePatch() end
+    if phase ~= "Farming" then table.clear(pendingPickups); resetTokenTarget(); clearIdlePatch() end
     State.phase = phase
     phaseLabel.Text = "Phase: " .. phase
     modeLabel.Text = "Mode: " .. phase
@@ -1984,12 +1992,22 @@ local function lockMovement()
             local humanoid = character and character:FindFirstChildOfClass("Humanoid")
             if humanoid then
                 local direction = Vector3.zero
-                if State.dig and State.phase == "Farming" and tokenGoal then
+                if State.dig and State.phase == "Farming" then
                     local root = liveRoot()
                     if root then
-                        local offset = tokenGoal - root.Position
-                        local horizontal = Vector3.new(offset.X, 0, offset.Z)
-                        if horizontal.Magnitude > 1.25 then direction = horizontal.Unit end
+                        -- Check pickup arrival every rendered frame, not just every
+                        -- 0.15s farm tick (9 studs at a WalkSpeed of 60).
+                        local target = tokenTarget
+                        if target and inField(target.zone, root.Position) and
+                            (horizontalDistance(root.Position,target.record.origin) <= pickupArrivalRadius(target.record)
+                            or not eligibleTarget(target.record,target.zone,root)) then
+                            collectStep(target.zone, root, true)
+                        end
+                        if tokenGoal then
+                            local offset = tokenGoal - root.Position
+                            local horizontal = Vector3.new(offset.X, 0, offset.Z)
+                            if horizontal.Magnitude > 1.25 then direction = horizontal.Unit end
+                        end
                     end
                 end
                 humanoid:Move(direction, false)
@@ -2005,6 +2023,7 @@ end
 local function finishFarm(ticket, message)
     if farmGeneration ~= ticket or not gui.Parent then return end
     State.farm = false
+    table.clear(pendingPickups)
     resetTokenTarget()
     clearIdlePatch()
     cancelConversionWorker()
@@ -3267,4 +3286,4 @@ gui.Destroying:Connect(function()
     for _, c in ipairs(connections) do c:Disconnect() end
 end)
 setStatus("Ready")
-print("[BTH Hub v1.6.6] Successfully loaded!")
+print("[BTH Hub v1.6.7] Successfully loaded!")
