@@ -1,4 +1,4 @@
--- Anime Brawlers Hub v2.0 | Standalone client build
+-- Anime Brawlers Hub v2.1 | Standalone client build
 -- Existing game commands only; no assumed stop-attack or acknowledgement remote.
 local Players = game:GetService('Players')
 local RS = game:GetService('ReplicatedStorage')
@@ -19,9 +19,12 @@ local CONFIG = {
     MaxVerticalDistance = 20, -- horizontal radius, with a separate height limit
     TargetCheck = 0.15, AttackRefresh = 1, ClickInterval = 0.06,
     RingInterval = 0.05, RingSegments = 64, RetryDelay = 1,
+    SummonInterval = 2.5, SummonStopFraction = 0.15, SummonCheck = 0.15,
 }
 local state = {
-    alive = true, farm = false, click = false, radius = CONFIG.Radius,
+    alive = true, farm = false, click = false, summon = false, radius = CONFIG.Radius,
+    nextSummon = 0, nextSummonCheck = 0, summonTarget = nil, summonHP = nil,
+    summonBaseline = nil, summonPeak = nil, summonOrigin = nil, summonInputBusy = false,
     target = nil, targetHealth = nil, targetSource = nil, targetDirty = false,
     lastAttack = -math.huge, nextAttack = 0, nextFarm = 0, nextClick = 0,
     nextRing = 0, character = nil, folder = nil, shown = true,
@@ -134,8 +137,8 @@ local C = {
 }
 local gui = create('ScreenGui', {Name='AnimeBrawlersHub', ResetOnSpawn=false,
     ZIndexBehavior=Enum.ZIndexBehavior.Sibling}, playerGui)
-local panel = create('Frame', {Size=UDim2.fromOffset(350,322),
-    Position=UDim2.new(.5,-175,.5,-161), BackgroundColor3=C.panel,
+local panel = create('Frame', {Size=UDim2.fromOffset(350,416),
+    Position=UDim2.new(.5,-175,.5,-208), BackgroundColor3=C.panel,
     BorderSizePixel=0}, gui)
 corner(panel,12)
 create('UIStroke', {Color=Color3.fromRGB(64,79,109),Transparency=.35}, panel)
@@ -147,7 +150,7 @@ local function label(parent, text, x,y,w,h,size, bold)
 end
 local header = create('Frame',{Name='DragHeader',Position=UDim2.fromOffset(0,0),
     Size=UDim2.new(1,-53,0,44),BackgroundTransparency=1,Active=true},panel)
-local title = label(header,'ANIME BRAWLERS HUB  |  V2.0',16,0,275,44,14,true)
+local title = label(header,'ANIME BRAWLERS HUB  |  V2.1',16,0,275,44,14,true)
 title.TextColor3=C.text
 local function button(text,x,y,w,h)
     local b=create('TextButton',{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
@@ -163,10 +166,12 @@ local minusBtn=button('−',15,139,44,38)
 local radiusLabel=label(panel,'Radius: 30 studs',65,139,220,38,13,true)
 radiusLabel.TextXAlignment=Enum.TextXAlignment.Center
 local plusBtn=button('+',291,139,44,38)
-local farmStatus=label(panel,'Farm: off',16,188,318,37,12,false)
-local clickStatus=label(panel,'Click: off',16,227,318,30,12,false)
-local hint=label(panel,'Right Ctrl: hide/show  •  Drag title to move',16,261,318,18,10,false)
-local unloadBtn=button('Unload Hub',15,286,320,26)
+local summonBtn=button('Smart Summon: OFF',15,183,320,38)
+local farmStatus=label(panel,'Farm: off',16,228,318,37,12,false)
+local clickStatus=label(panel,'Click: off',16,267,318,30,12,false)
+local summonStatus=label(panel,'Summon: off',16,300,318,48,12,false)
+local hint=label(panel,'Right Ctrl: hide/show  •  Drag title to move',16,355,318,18,10,false)
+local unloadBtn=button('Unload Hub',15,380,320,26)
 local function setStatus(obj,text,isError)
     local color=isError and C.error or C.muted
     if obj.Text~=text then obj.Text=text end
@@ -219,9 +224,132 @@ local function updateRing(now,hrp)
     setRingVisible(true)
 end
 
+-- Smart Summon uses the visible single-summon E shortcut, never an assumed remote.
+local function resetSummonTarget()
+    state.summonTarget, state.summonHP, state.summonBaseline, state.summonPeak = nil, nil, nil, nil
+end
+local function maxHealth(npc)
+    local hum = npc:FindFirstChildOfClass('Humanoid')
+    if hum and hum.MaxHealth > 0 then return hum.MaxHealth end
+    for _, key in ipairs({'MaxHealth','MaxHP','MaximumHealth','MaximumHP'}) do
+        local value = npc:GetAttribute(key)
+        if type(value)=='number' and value>0 and value<math.huge then return value end
+        local obj = npc:FindFirstChild(key,true)
+        if obj and (obj:IsA('NumberValue') or obj:IsA('IntValue')) and obj.Value>0 and obj.Value<math.huge then return obj.Value end
+    end
+end
+local function summonInput()
+    local press, release = env.keypress or keypress, env.keyrelease or keyrelease
+    if type(press)=='function' and type(release)=='function' then
+        return function() press(0x45) end, function() release(0x45) end
+    end
+    local ok, vim = pcall(function() return game:GetService('VirtualInputManager') end)
+    if ok and vim then
+        return function() vim:SendKeyEvent(true,Enum.KeyCode.E,false,game) end,
+            function() vim:SendKeyEvent(false,Enum.KeyCode.E,false,game) end
+    end
+end
+local heldRelease
+local function releaseSummonKey()
+    if not heldRelease then return true end
+    local release = heldRelease
+    heldRelease = nil
+    return pcall(release)
+end
+local function stopSummon(message)
+    state.summon=false
+    resetSummonTarget()
+    releaseSummonKey()
+    paintToggle(summonBtn,false,'Smart Summon')
+    setStatus(summonStatus,message or 'Summon: off',message~=nil)
+end
+local function sendSummon(now)
+    if state.summonInputBusy then return end
+    local down,up = summonInput()
+    if not down then stopSummon('Summon: E-key input unavailable'); return end
+    state.nextSummon=now+CONFIG.SummonInterval
+    state.summonInputBusy=true
+    local ok,err=pcall(down)
+    if not ok then
+        pcall(up)
+        state.summonInputBusy=false
+        stopSummon('Summon: E-key input failed: '..tostring(err)); return
+    end
+    heldRelease=up
+    setStatus(summonStatus,'Summon: E pressed (result unverified)')
+    task.delay(.05,function()
+        local released,reason=releaseSummonKey()
+        state.summonInputBusy=false
+        if state.alive and not released then stopSummon('Summon: key release failed: '..tostring(reason)) end
+    end)
+end
+local function summonStep(now,hrp)
+    if not state.summon or now<state.nextSummonCheck then return end
+    state.nextSummonCheck=now+CONFIG.SummonCheck
+    if not hrp or UIS:GetFocusedTextBox() then
+        setStatus(summonStatus,'Summon: waiting for character/input'); return
+    end
+    if not state.summonOrigin then
+        stopSummon('Summon: enable beside the summon machine'); return
+    end
+    if (hrp.Position-state.summonOrigin).Magnitude>10 then
+        setStatus(summonStatus,'Summon: paused; moved away from start spot'); return
+    end
+    if not state.farm then
+        if now>=state.nextSummon then sendSummon(now) end
+        return
+    end
+    local target=state.target
+    local folder=state.folder
+    if not target or not folder or target.Parent~=folder then
+        resetSummonTarget()
+        setStatus(summonStatus,'Summon: waiting for a live farm target'); return
+    end
+    local hp=health(target)
+    if type(hp)~='number' or hp~=hp or hp==math.huge then
+        setStatus(summonStatus,'Summon: paused; enemy HP unavailable'); return
+    end
+    if hp<=0 then
+        resetSummonTarget()
+        setStatus(summonStatus,'Summon: waiting for respawn'); return
+    end
+    if state.summonTarget~=target or state.summonHP==nil or hp>state.summonHP then
+        state.summonTarget=target
+        state.summonHP=hp
+        state.summonBaseline=hp
+        state.summonPeak=hp
+        setStatus(summonStatus,'Summon: waiting for combat damage'); return
+    end
+    state.summonHP=hp
+    state.summonPeak=math.max(state.summonPeak or hp,hp)
+    local maximum=maxHealth(target) or state.summonPeak
+    if hp<=maximum*CONFIG.SummonStopFraction then
+        setStatus(summonStatus,'Summon: paused; enemy HP at/below 15%'); return
+    end
+    if hp>=state.summonBaseline then
+        setStatus(summonStatus,'Summon: waiting for damage before next E'); return
+    end
+    if now>=state.nextSummon and not state.summonInputBusy then
+        state.summonBaseline=hp
+        sendSummon(now)
+    end
+end
 -- Input and lifetime
+bind(summonBtn.Activated,function()
+    if state.summon then stopSummon(); return end
+    local hrp=root()
+    if not hrp then setStatus(summonStatus,'Summon: character unavailable',true); return end
+    if state.summonInputBusy then return end
+    state.summon=true
+    state.summonOrigin=hrp.Position
+    state.nextSummon,state.nextSummonCheck=0,0
+    resetSummonTarget()
+    paintToggle(summonBtn,true,'Smart Summon')
+    setStatus(summonStatus,'Summon: starting (stand near machine)')
+end)
 bind(farmBtn.Activated,function()
     state.farm=not state.farm
+    resetSummonTarget()
     clearTarget()
     state.nextFarm,state.nextRing=0,0
     paintToggle(farmBtn,state.farm,'Proximity Auto Farm')
@@ -274,7 +402,8 @@ bind(UIS.InputChanged,function(input)
 end)
 cleanup=function()
     if not state.alive then return end
-    state.alive,state.farm,state.click=false,false,false
+    state.alive,state.farm,state.click,state.summon=false,false,false,false
+    releaseSummonKey()
     clearTarget()
     for _,connection in ipairs(connections) do connection:Disconnect() end
     table.clear(connections)
@@ -365,7 +494,7 @@ local function clickStep(now,hrp)
 end
 -- Single scheduler, no catch-up bursts after frame lag. No scanning when disabled.
 bind(RunService.Heartbeat,function()
-    if not state.alive or (not state.farm and not state.click) then return end
+    if not state.alive or (not state.farm and not state.click and not state.summon) then return end
     local now=os.clock()
     local hrp=root()
     if state.farm then
@@ -383,5 +512,9 @@ bind(RunService.Heartbeat,function()
             setStatus(clickStatus,'Click error: '..tostring(err),true)
         end
     end
+    if state.summon then
+        local ok,err=pcall(summonStep,now,hrp)
+        if not ok then stopSummon('Summon error: '..tostring(err)) end
+    end
 end)
-print('[Anime Brawlers Hub V2.0] Loaded. Right Ctrl to hide/show.')
+print('[Anime Brawlers Hub V2.1] Loaded. Right Ctrl to hide/show.')
