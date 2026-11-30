@@ -1,356 +1,387 @@
--- Anime Brawlers Simulator | Proximity Auto Farm + Auto Click
--- Standalone test build. Run again to replace the previous instance.
+-- Anime Brawlers Hub v2.0 | Standalone client build
+-- Existing game commands only; no assumed stop-attack or acknowledgement remote.
 local Players = game:GetService('Players')
 local RS = game:GetService('ReplicatedStorage')
 local RunService = game:GetService('RunService')
 local UIS = game:GetService('UserInputService')
-local TweenService = game:GetService('TweenService')
 local player = Players.LocalPlayer
-local remotes = RS:WaitForChild('GameRemotes')
-local action = remotes:WaitForChild('Action')
-local npcFolder = workspace:WaitForChild('LiveNPCs')
+if not player then return end
+local playerGui = player:WaitForChild('PlayerGui', 10)
+if not playerGui then error('PlayerGui unavailable') end
+
 local env = (getgenv and getgenv()) or _G
-if env.ABSHubCleanup then pcall(env.ABSHubCleanup) end
-local alive, farm, click = true, false, false
-local radius, clickInterval = 30, 0.06
-local selected, lastAttack = nil, 0
-local targetWasDead = false
-local lastTargetHealth = nil
+if type(env.ABSHubCleanup) == 'function' then pcall(env.ABSHubCleanup) end
+local oldGui = playerGui:FindFirstChild('AnimeBrawlersHub')
+if oldGui then oldGui:Destroy() end
+
+local CONFIG = {
+    Radius = 30, MinRadius = 10, MaxRadius = 100, RadiusStep = 10,
+    MaxVerticalDistance = 20, -- horizontal radius, with a separate height limit
+    TargetCheck = 0.15, AttackRefresh = 1, ClickInterval = 0.06,
+    RingInterval = 0.05, RingSegments = 64, RetryDelay = 1,
+}
+local state = {
+    alive = true, farm = false, click = false, radius = CONFIG.Radius,
+    target = nil, targetHealth = nil, targetSource = nil, targetDirty = false,
+    lastAttack = -math.huge, nextAttack = 0, nextFarm = 0, nextClick = 0,
+    nextRing = 0, character = nil, folder = nil, shown = true,
+}
 local connections = {}
+local healthConnection
+local cleanup
 local function bind(signal, fn)
     local c = signal:Connect(fn)
-    table.insert(connections,c)
+    connections[#connections + 1] = c
     return c
+end
+local function create(class, props, parent)
+    local obj = Instance.new(class)
+    for k, v in pairs(props) do obj[k] = v end
+    obj.Parent = parent
+    return obj
+end
+local function corner(obj, r)
+    create('UICorner', {CornerRadius = UDim.new(0, r)}, obj)
 end
 local function root()
     local char = player.Character
-    return char and char:FindFirstChild('HumanoidRootPart')
+    local part = char and char:FindFirstChild('HumanoidRootPart')
+    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    if not part or not part:IsA('BasePart') or not part:IsDescendantOf(workspace) then return nil end
+    if hum and hum.Health <= 0 then return nil end
+    return part
+end
+local function actionRemote()
+    local remotes = RS:FindFirstChild('GameRemotes')
+    local remote = remotes and remotes:FindFirstChild('Action')
+    if remote and remote:IsA('RemoteEvent') then return remote end
 end
 local function npcPart(npc)
-    if npc:IsA('Model') then
-        return npc.PrimaryPart or npc:FindFirstChild('HumanoidRootPart') or npc:FindFirstChildWhichIsA('BasePart',true)
-    elseif npc:IsA('BasePart') then
-        return npc
-    end
+    if npc:IsA('BasePart') then return npc end
+    if not npc:IsA('Model') then return nil end
+    local part = npc.PrimaryPart or npc:FindFirstChild('HumanoidRootPart')
+    if part and part:IsA('BasePart') then return part end
+    return npc:FindFirstChildWhichIsA('BasePart', true)
 end
-local function valid(npc)
-    if not npc or not npc.Parent or not npc:IsDescendantOf(npcFolder) then return false end
+local HEALTH_KEYS = {'Health', 'HP', 'CurrentHealth', 'CurrentHP'}
+-- Single health resolver for both acquisition and tracking. Also returns a change signal.
+local function health(npc)
+    local hum = npc:FindFirstChildOfClass('Humanoid')
+    if hum then return hum.Health, hum, hum.HealthChanged end
+    for _, key in ipairs(HEALTH_KEYS) do
+        local value = npc:GetAttribute(key)
+        if type(value) == 'number' then
+            return value, 'attribute:' .. key, npc:GetAttributeChangedSignal(key)
+        end
+    end
+    for _, key in ipairs(HEALTH_KEYS) do
+        local obj = npc:FindFirstChild(key, true)
+        if obj and (obj:IsA('NumberValue') or obj:IsA('IntValue')) then
+            return obj.Value, obj, obj:GetPropertyChangedSignal('Value')
+        end
+    end
+    return nil, nil, nil
+end
+local function candidate(npc, folder, hrp)
+    if not npc or npc.Parent ~= folder then return nil end
     local part = npcPart(npc)
-    if not part then return false end
-    local hum = npc:IsA('Model') and npc:FindFirstChildOfClass('Humanoid')
-    if hum and hum.Health <= 0 then return false end
-    -- Some NPCs expose health as a numeric attribute or Value object instead of Humanoid.
-    local health = npc:GetAttribute('Health') or npc:GetAttribute('HP')
-    if type(health)=='number' and health <= 0 then return false end
-    for _,name in ipairs({'Health','HP'}) do
-        local obj=npc:FindFirstChild(name)
-        if obj and obj:IsA('NumberValue') and obj.Value<=0 then return false end
-    end
-    return true, part
+    if not part or not part:IsDescendantOf(workspace) then return nil end
+    local delta = part.Position - hrp.Position
+    if math.abs(delta.Y) > CONFIG.MaxVerticalDistance then return nil end
+    local d2 = delta.X * delta.X + delta.Z * delta.Z
+    if d2 > state.radius * state.radius then return nil end
+    local hp, source, signal = health(npc)
+    if hp ~= nil and (hp ~= hp or hp <= 0) then return nil end
+    return d2, hp, source, signal
 end
-local gui = Instance.new('ScreenGui')
-gui.Name='AnimeBrawlersHub'
-gui.ResetOnSpawn=false
-gui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
-gui.Parent=player:WaitForChild('PlayerGui')
-local panel=Instance.new('Frame')
-panel.Size=UDim2.fromOffset(335,265)
-panel.Position=UDim2.new(0.5,-167,0.5,-132)
-panel.BackgroundColor3=Color3.fromRGB(21,24,34)
-panel.BorderSizePixel=0
-panel.Parent=gui
-Instance.new('UICorner',panel).CornerRadius=UDim.new(0,12)
-local stroke=Instance.new('UIStroke',panel)
-stroke.Color=Color3.fromRGB(64,79,109)
-stroke.Transparency=.35
-local title=Instance.new('TextLabel')
-title.Size=UDim2.new(1,-55,0,42)
-title.Position=UDim2.fromOffset(16,2)
-title.BackgroundTransparency=1
-title.Text='ANIME BRAWLERS HUB  |  V1.3'
-title.TextColor3=Color3.fromRGB(235,240,255)
-title.Font=Enum.Font.GothamBold
-title.TextSize=14
-title.TextXAlignment=Enum.TextXAlignment.Left
-title.Parent=panel
-local function button(text,y)
-    local b=Instance.new('TextButton')
-    b.Size=UDim2.new(1,-30,0,38)
-    b.Position=UDim2.fromOffset(15,y)
-    b.BackgroundColor3=Color3.fromRGB(37,44,59)
-    b.Text=text
-    b.TextColor3=Color3.fromRGB(234,240,255)
-    b.Font=Enum.Font.GothamMedium
-    b.TextSize=13
-    b.AutoButtonColor=false
-    b.Parent=panel
-    Instance.new('UICorner',b).CornerRadius=UDim.new(0,8)
+local function disconnectHealth()
+    if healthConnection then healthConnection:Disconnect(); healthConnection = nil end
+end
+local function clearTarget()
+    disconnectHealth()
+    state.target, state.targetHealth, state.targetSource = nil, nil, nil
+    state.targetDirty = false
+    state.lastAttack, state.nextAttack = -math.huge, 0
+end
+local function watchHealth(npc, hp, source, signal)
+    disconnectHealth()
+    state.targetHealth, state.targetSource = hp, source
+    if not signal then return end
+    healthConnection = signal:Connect(function()
+        if not state.alive or state.target ~= npc then return end
+        local value = health(npc)
+        local old = state.targetHealth
+        state.targetHealth = value
+        -- Preserve the death transition even if a recycled model revives before the next tick.
+        if (value ~= nil and value <= 0) or (old ~= nil and old <= 0 and value ~= nil and value > 0) then
+            state.targetDirty = true
+            state.nextFarm = 0
+        end
+    end)
+end
+local function chooseTarget(npc, hp, source, signal)
+    clearTarget()
+    state.target = npc
+    state.targetDirty = true
+    watchHealth(npc, hp, source, signal)
+end
+
+-- Interface
+local C = {
+    panel = Color3.fromRGB(21,24,34), button = Color3.fromRGB(37,44,59),
+    on = Color3.fromRGB(36,99,102), text = Color3.fromRGB(235,240,255),
+    muted = Color3.fromRGB(158,177,207), error = Color3.fromRGB(255,153,140),
+}
+local gui = create('ScreenGui', {Name='AnimeBrawlersHub', ResetOnSpawn=false,
+    ZIndexBehavior=Enum.ZIndexBehavior.Sibling}, playerGui)
+local panel = create('Frame', {Size=UDim2.fromOffset(350,322),
+    Position=UDim2.new(.5,-175,.5,-161), BackgroundColor3=C.panel,
+    BorderSizePixel=0}, gui)
+corner(panel,12)
+create('UIStroke', {Color=Color3.fromRGB(64,79,109),Transparency=.35}, panel)
+local function label(parent, text, x,y,w,h,size, bold)
+    return create('TextLabel', {Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
+        BackgroundTransparency=1,Text=text,TextColor3=C.muted,TextSize=size,
+        Font=bold and Enum.Font.GothamBold or Enum.Font.Gotham,
+        TextWrapped=true,TextXAlignment=Enum.TextXAlignment.Left},parent)
+end
+local header = create('Frame',{Name='DragHeader',Position=UDim2.fromOffset(0,0),
+    Size=UDim2.new(1,-53,0,44),BackgroundTransparency=1,Active=true},panel)
+local title = label(header,'ANIME BRAWLERS HUB  |  V2.0',16,0,275,44,14,true)
+title.TextColor3=C.text
+local function button(text,x,y,w,h)
+    local b=create('TextButton',{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
+        BackgroundColor3=C.button,TextColor3=C.text,Text=text,TextSize=13,
+        Font=Enum.Font.GothamMedium,AutoButtonColor=true,BorderSizePixel=0},panel)
+    corner(b,8)
     return b
 end
-local farmBtn=button('Proximity Auto Farm: OFF',51)
-local clickBtn=button('Auto Click (DPC): OFF',95)
-local radiusBtn=button('Radius: 30 studs  (+10)',139)
-local status=Instance.new('TextLabel')
-status.Position=UDim2.fromOffset(16,189)
-status.Size=UDim2.new(1,-32,0,45)
-status.BackgroundTransparency=1
-status.Text='Ready. Enable Auto Farm near enemies.'
-status.TextColor3=Color3.fromRGB(158,177,207)
-status.TextSize=12
-status.Font=Enum.Font.Gotham
-status.TextWrapped=true
-status.TextXAlignment=Enum.TextXAlignment.Left
-status.Parent=panel
-local hint=Instance.new('TextLabel')
-hint.Position=UDim2.fromOffset(16,237)
-hint.Size=UDim2.new(1,-32,0,18)
-hint.BackgroundTransparency=1
-hint.Text='Right Ctrl: hide/show  •  Drag title to move'
-hint.TextColor3=Color3.fromRGB(120,139,169)
-hint.TextSize=10
-hint.Font=Enum.Font.Gotham
-hint.Parent=panel
-local close=Instance.new('TextButton')
-close.Position=UDim2.new(1,-40,0,8)
-close.Size=UDim2.fromOffset(29,28)
-close.Text='×'
-close.TextSize=19
-close.Font=Enum.Font.GothamBold
-close.TextColor3=Color3.fromRGB(225,232,245)
-close.BackgroundColor3=Color3.fromRGB(48,56,73)
-close.Parent=panel
-Instance.new('UICorner',close).CornerRadius=UDim.new(0,7)
--- Bright red, always-visible outline. Handle adornments render through terrain/parts.
-local ringAnchor=Instance.new('Part')
-ringAnchor.Name='ABS_RadiusAnchor'
-ringAnchor.Size=Vector3.new(.2,.2,.2)
-ringAnchor.Anchored=true
-ringAnchor.CanCollide=false
-ringAnchor.CanTouch=false
-ringAnchor.CanQuery=false
-ringAnchor.Transparency=1
-ringAnchor.Parent=workspace
-local ringSegments={}
-local SEGMENTS=64
-for i=1,SEGMENTS do
-    local adorn=Instance.new('BoxHandleAdornment')
-    adorn.Name='RadiusSegment_'..i
-    adorn.Adornee=ringAnchor
-    adorn.AlwaysOnTop=true
-    adorn.ZIndex=10
-    adorn.Color3=Color3.fromRGB(255,35,45)
-    adorn.Transparency=0
-    adorn.Parent=gui
-    ringSegments[i]=adorn
+local hideBtn=button('×',307,8,30,28)
+local farmBtn=button('Proximity Auto Farm: OFF',15,51,320,38)
+local clickBtn=button('Auto Click (DPC): OFF',15,95,320,38)
+local minusBtn=button('−',15,139,44,38)
+local radiusLabel=label(panel,'Radius: 30 studs',65,139,220,38,13,true)
+radiusLabel.TextXAlignment=Enum.TextXAlignment.Center
+local plusBtn=button('+',291,139,44,38)
+local farmStatus=label(panel,'Farm: off',16,188,318,37,12,false)
+local clickStatus=label(panel,'Click: off',16,227,318,30,12,false)
+local hint=label(panel,'Right Ctrl: hide/show  •  Drag title to move',16,261,318,18,10,false)
+local unloadBtn=button('Unload Hub',15,286,320,26)
+local function setStatus(obj,text,isError)
+    local color=isError and C.error or C.muted
+    if obj.Text~=text then obj.Text=text end
+    if obj.TextColor3~=color then obj.TextColor3=color end
 end
-local function updateRing()
-    local arc=2*math.pi*radius/SEGMENTS
-    for i,adorn in ipairs(ringSegments) do
-        local angle=(i-.5)*2*math.pi/SEGMENTS
-        adorn.Size=Vector3.new(arc+.12,.22,.32)
-        adorn.CFrame=CFrame.new(radius*math.cos(angle),0,radius*math.sin(angle))
+local function paintToggle(obj,on,text)
+    obj.Text=text..(on and ': ON' or ': OFF')
+    obj.BackgroundColor3=on and C.on or C.button
+end
+
+-- Radius visualization: a single anchor, reused raycast parameters, inactive when off.
+local anchor=create('Part',{Name='ABS_RadiusAnchor',Size=Vector3.new(.2,.2,.2),
+    Anchored=true,CanCollide=false,CanTouch=false,CanQuery=false,Transparency=1},workspace)
+local ring={}
+local params=RaycastParams.new()
+params.FilterType=Enum.RaycastFilterType.Exclude
+local ringCharacter
+local ringVisible=false
+for i=1,CONFIG.RingSegments do
+    ring[i]=create('BoxHandleAdornment',{Name='RadiusSegment_'..i,Adornee=anchor,
+        AlwaysOnTop=true,ZIndex=10,Color3=Color3.fromRGB(255,35,45),Transparency=0,
+        Visible=false},gui)
+end
+local function setRingVisible(value)
+    if ringVisible==value then return end
+    ringVisible=value
+    for _,segment in ipairs(ring) do segment.Visible=value end
+end
+local function ringGeometry()
+    local arc=2*math.pi*state.radius/CONFIG.RingSegments
+    for i,segment in ipairs(ring) do
+        local angle=(i-.5)*2*math.pi/CONFIG.RingSegments
+        segment.Size=Vector3.new(arc+.12,.22,.32)
+        segment.CFrame=CFrame.new(state.radius*math.cos(angle),0,state.radius*math.sin(angle))
             * CFrame.Angles(0,-angle-math.pi/2,0)
-        adorn.Visible=farm
     end
 end
-updateRing()
-local function setButton(b,on,label)
-    b.Text=label..(on and ': ON' or ': OFF')
-    TweenService:Create(b,TweenInfo.new(.18),{BackgroundColor3=on and Color3.fromRGB(36,99,102) or Color3.fromRGB(37,44,59)}):Play()
+ringGeometry()
+local function updateRing(now,hrp)
+    if not state.farm or not hrp then setRingVisible(false); return end
+    if now<state.nextRing then return end
+    state.nextRing=now+CONFIG.RingInterval
+    if ringCharacter~=player.Character then
+        ringCharacter=player.Character
+        params.FilterDescendantsInstances={ringCharacter,anchor}
+    end
+    local p=hrp.Position
+    local hit=workspace:Raycast(p+Vector3.new(0,4,0),Vector3.new(0,-35,0),params)
+    anchor.CFrame=CFrame.new(p.X,hit and hit.Position.Y+.35 or p.Y-2.5,p.Z)
+    setRingVisible(true)
 end
-bind(farmBtn.MouseButton1Click,function()
-    farm=not farm
-    selected=nil
-    lastAttack=0
-    targetWasDead=false
-    lastTargetHealth=nil
-    setButton(farmBtn,farm,'Proximity Auto Farm')
-    updateRing()
-end)
-bind(clickBtn.MouseButton1Click,function()
-    click=not click
-    setButton(clickBtn,click,'Auto Click (DPC)')
-end)
-bind(radiusBtn.MouseButton1Click,function()
-    radius=radius+10
-    if radius>100 then radius=10 end
-    radiusBtn.Text='Radius: '..radius..' studs  (+10)'
-    updateRing()
-end)
--- Header drag surface, excluding the close button.
-local header=Instance.new('Frame')
-header.Name='DragHeader'
-header.BackgroundTransparency=1
-header.Size=UDim2.new(1,-54,0,44)
-header.Position=UDim2.fromOffset(0,0)
-header.Active=true
-header.ZIndex=3
-header.Parent=panel
-title.ZIndex=4
-title.Parent=header
-title.Position=UDim2.fromOffset(16,2)
-title.Size=UDim2.new(1,-16,0,42)
 
-local dragging, dragStart, startPos
+-- Input and lifetime
+bind(farmBtn.Activated,function()
+    state.farm=not state.farm
+    clearTarget()
+    state.nextFarm,state.nextRing=0,0
+    paintToggle(farmBtn,state.farm,'Proximity Auto Farm')
+    if not state.farm then
+        setRingVisible(false)
+        setStatus(farmStatus,'Farm: off (no more target requests)')
+    else
+        setStatus(farmStatus,'Farm: scanning...')
+    end
+end)
+bind(clickBtn.Activated,function()
+    state.click=not state.click
+    state.nextClick=0
+    paintToggle(clickBtn,state.click,'Auto Click (DPC)')
+    setStatus(clickStatus,state.click and 'Click: starting...' or 'Click: off')
+end)
+local function changeRadius(step)
+    state.radius=math.clamp(state.radius+step,CONFIG.MinRadius,CONFIG.MaxRadius)
+    radiusLabel.Text='Radius: '..state.radius..' studs'
+    ringGeometry()
+    state.nextFarm,state.nextRing=0,0
+end
+bind(minusBtn.Activated,function() changeRadius(-CONFIG.RadiusStep) end)
+bind(plusBtn.Activated,function() changeRadius(CONFIG.RadiusStep) end)
+local function setShown(show)
+    state.shown=show
+    panel.Visible=show
+end
+bind(hideBtn.Activated,function() setShown(false) end)
+bind(UIS.InputBegan,function(input,processed)
+    if not processed and input.KeyCode==Enum.KeyCode.RightControl then setShown(not state.shown) end
+end)
+local dragging,dragStart,startPos
 bind(header.InputBegan,function(input)
     if input.UserInputType==Enum.UserInputType.MouseButton1 then
-        dragging=true
-        dragStart=input.Position
-        startPos=panel.Position
+        dragging=true; dragStart=input.Position; startPos=panel.AbsolutePosition
     end
 end)
 bind(UIS.InputEnded,function(input)
     if input.UserInputType==Enum.UserInputType.MouseButton1 then dragging=false end
 end)
 bind(UIS.InputChanged,function(input)
-    if dragging and input.UserInputType==Enum.UserInputType.MouseMovement then
-        local d=input.Position-dragStart
-        panel.Position=UDim2.new(startPos.X.Scale,startPos.X.Offset+d.X,startPos.Y.Scale,startPos.Y.Offset+d.Y)
-    end
+    if not dragging or input.UserInputType~=Enum.UserInputType.MouseMovement then return end
+    local delta=input.Position-dragStart
+    local camera=workspace.CurrentCamera
+    local viewport=camera and camera.ViewportSize or Vector2.new(1920,1080)
+    local size=panel.AbsoluteSize
+    panel.Position=UDim2.fromOffset(math.clamp(startPos.X+delta.X,0,math.max(0,viewport.X-size.X)),
+        math.clamp(startPos.Y+delta.Y,0,math.max(0,viewport.Y-size.Y-36)))
 end)
-local panelShown=true
-local panelTween
-local shownSize=panel.Size
-local function setPanelVisible(show)
-    panelShown=show
-    if panelTween then panelTween:Cancel() end
-    if show then
-        panel.Visible=true
-        panel.Size=UDim2.fromOffset(310,240)
-        panel.BackgroundTransparency=.35
-    end
-    panelTween=TweenService:Create(panel,TweenInfo.new(.2,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),{
-        Size=show and shownSize or UDim2.fromOffset(310,240),
-        BackgroundTransparency=show and 0 or .35
-    })
-    panelTween:Play()
-    if not show then
-        local thisTween=panelTween
-        task.spawn(function()
-            thisTween.Completed:Wait()
-            if alive and not panelShown and panelTween==thisTween then panel.Visible=false end
-        end)
-    end
-end
-bind(UIS.InputBegan,function(input,processed)
-    if not processed and input.KeyCode==Enum.KeyCode.RightControl then
-        setPanelVisible(not panelShown)
-    end
-end)
-local function cleanup()
-    alive=false
-    for _,c in ipairs(connections) do pcall(function() c:Disconnect() end) end
-    pcall(function() ringAnchor:Destroy() end)
-    pcall(function() gui:Destroy() end)
+cleanup=function()
+    if not state.alive then return end
+    state.alive,state.farm,state.click=false,false,false
+    clearTarget()
+    for _,connection in ipairs(connections) do connection:Disconnect() end
+    table.clear(connections)
+    anchor:Destroy()
+    gui:Destroy()
     if env.ABSHubCleanup==cleanup then env.ABSHubCleanup=nil end
 end
 env.ABSHubCleanup=cleanup
-bind(close.MouseButton1Click,function() setPanelVisible(false) end)
-bind(RunService.Heartbeat,function()
-    if not alive or not ringAnchor.Parent then return end
-    local hrp=root()
-    if hrp then
-        -- Ground raycast avoids the radius sinking below the map surface.
-        local params=RaycastParams.new()
-        params.FilterType=Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances={player.Character,ringAnchor}
-        local hit=workspace:Raycast(hrp.Position+Vector3.new(0,4,0),Vector3.new(0,-35,0),params)
-        local y=hit and hit.Position.Y+.35 or hrp.Position.Y-2.5
-        ringAnchor.CFrame=CFrame.new(hrp.Position.X,y,hrp.Position.Z)
+bind(unloadBtn.Activated,cleanup)
+bind(gui.Destroying,cleanup)
+
+-- Farm engine: hold a valid target, scan only when a replacement is needed.
+local function farmStep(now,hrp)
+    if not state.farm or now<state.nextFarm then return end
+    state.nextFarm=now+CONFIG.TargetCheck
+    local folder=workspace:FindFirstChild('LiveNPCs')
+    if state.folder~=folder or state.character~=player.Character then
+        clearTarget(); state.folder=folder; state.character=player.Character
     end
-end)
--- Read health from common NPC layouts, including nested UI-backed values.
-local function readHealth(npc)
-    local hum=npc:FindFirstChildOfClass('Humanoid')
-    if hum then return hum.Health end
-    for _,key in ipairs({'Health','HP','CurrentHealth','CurrentHP'}) do
-        local v=npc:GetAttribute(key)
-        if typeof(v)=='number' then return v end
-        local obj=npc:FindFirstChild(key,true)
-        if obj and (obj:IsA('NumberValue') or obj:IsA('IntValue')) then
-            return obj.Value
-        end
+    if not hrp or not folder then
+        clearTarget()
+        setStatus(farmStatus,not hrp and 'Farm: waiting for character...' or 'Farm: waiting for LiveNPCs...')
+        return
     end
-    return nil
-end
--- Short, bounded refresh is important when the server reuses the same NPC instance.
--- We also reset immediately on death or on a new instance spawning.
-bind(npcFolder.ChildRemoved,function(npc)
-    if npc==selected then
-        selected=nil
-        lastAttack=0
-        targetWasDead=true
-        lastTargetHealth=nil
-    end
-end)
-bind(npcFolder.ChildAdded,function(npc)
-    -- Force the next scan to re-evaluate, including bosses that reuse their name.
-    if selected==nil or npc.Name==(selected and selected.Name) then
-        lastAttack=0
-    end
-end)
-task.spawn(function()
-    while alive do
-        if farm then
-            local hrp=root()
-            if hrp then
-                local best,bestDist=nil,math.huge
-                local currentHealth
-                for _,npc in ipairs(npcFolder:GetChildren()) do
-                    local ok,part=valid(npc)
-                    if ok then
-                        local hp=readHealth(npc)
-                        if hp==nil or hp>0 then
-                            local dist=(Vector3.new(part.Position.X,0,part.Position.Z)-Vector3.new(hrp.Position.X,0,hrp.Position.Z)).Magnitude
-                            if dist<=radius and dist<bestDist then
-                                best,bestDist,currentHealth=npc,dist,hp
-                            end
-                        end
-                    end
-                end
-                if best then
-                    local changed=best~=selected
-                    local respawned=targetWasDead or
-                        (best==selected and lastTargetHealth~=nil and currentHealth~=nil
-                         and currentHealth>lastTargetHealth and lastTargetHealth<=0)
-                    -- Refresh the command even if the NPC model was reused after respawn.
-                    if changed or respawned or os.clock()-lastAttack>=1 then
-                        local ok,err=pcall(function() action:FireServer('AttackTarget',best) end)
-                        if ok then
-                            selected=best
-                            lastAttack=os.clock()
-                            targetWasDead=false
-                        else
-                            status.Text='AttackTarget failed: '..tostring(err)
-                        end
-                    end
-                    lastTargetHealth=currentHealth
-                    status.Text='Target: '..best.Name..'  |  '..math.floor(bestDist)..' studs'
-                else
-                    if selected then targetWasDead=true end
-                    selected=nil
-                    lastAttack=0
-                    lastTargetHealth=nil
-                    status.Text='Scanning for NPCs within '..radius..' studs...'
-                end
-            else
-                selected=nil
-                lastAttack=0
-                status.Text='Waiting for character...'
+    local d2,hp,source,signal=candidate(state.target,folder,hrp)
+    if not d2 then
+        clearTarget()
+        local best,bestD2,bestHP,bestSource,bestSignal=nil,math.huge,nil,nil,nil
+        for _,npc in ipairs(folder:GetChildren()) do
+            local distance,value,src,sig=candidate(npc,folder,hrp)
+            if distance and distance<bestD2 then
+                best,bestD2,bestHP,bestSource,bestSignal=npc,distance,value,src,sig
             end
-        elseif not click then
-            status.Text='Ready. Enable Auto Farm near enemies.'
         end
-        task.wait(.15)
+        if not best then
+            setStatus(farmStatus,'Farm: scanning within '..state.radius..' studs...')
+            return
+        end
+        chooseTarget(best,bestHP,bestSource,bestSignal)
+        d2,hp=bestD2,bestHP
+    elseif source~=state.targetSource then
+        watchHealth(state.target,hp,source,signal)
+        state.targetDirty=true
+    else
+        local previous=state.targetHealth
+        if previous~=nil and previous<=0 and hp~=nil and hp>0 then state.targetDirty=true end
+        state.targetHealth=hp
+    end
+    local target=state.target
+    if now<state.nextAttack then return end
+    if state.targetDirty or now-state.lastAttack>=CONFIG.AttackRefresh then
+        local remote=actionRemote()
+        if not remote then
+            state.nextAttack=now+CONFIG.RetryDelay
+            setStatus(farmStatus,'Farm: Action remote unavailable',true)
+            return
+        end
+        local ok,err=pcall(function() remote:FireServer('AttackTarget',target) end)
+        if not ok then
+            state.nextAttack=now+CONFIG.RetryDelay
+            setStatus(farmStatus,'Farm request failed: '..tostring(err),true)
+            return
+        end
+        state.lastAttack=now
+        state.targetDirty=false
+    end
+    -- FireServer has no acknowledgement; the label deliberately reports only the chosen target.
+    setStatus(farmStatus,'Target: '..target.Name..' | '..math.floor(math.sqrt(d2))..' studs'
+        ..(hp==nil and ' | HP unknown' or ''))
+end
+local function clickStep(now,hrp)
+    if not state.click or now<state.nextClick then return end
+    state.nextClick=now+CONFIG.ClickInterval
+    if not hrp then setStatus(clickStatus,'Click: waiting for character...'); return end
+    local remote=actionRemote()
+    if not remote then
+        state.nextClick=now+CONFIG.RetryDelay
+        setStatus(clickStatus,'Click: Action remote unavailable',true)
+        return
+    end
+    local ok,err=pcall(function() remote:FireServer('DPC') end)
+    if not ok then
+        state.nextClick=now+CONFIG.RetryDelay
+        setStatus(clickStatus,'Click request failed: '..tostring(err),true)
+        return
+    end
+    setStatus(clickStatus,'Click: requests sent (server acceptance unknown)')
+end
+-- Single scheduler, no catch-up bursts after frame lag. No scanning when disabled.
+bind(RunService.Heartbeat,function()
+    if not state.alive or (not state.farm and not state.click) then return end
+    local now=os.clock()
+    local hrp=root()
+    if state.farm then
+        local ok,err=pcall(farmStep,now,hrp)
+        if not ok then
+            clearTarget(); state.nextFarm=now+CONFIG.RetryDelay
+            setStatus(farmStatus,'Farm error: '..tostring(err),true)
+        end
+        updateRing(now,hrp)
+    end
+    if state.click then
+        local ok,err=pcall(clickStep,now,hrp)
+        if not ok then
+            state.nextClick=now+CONFIG.RetryDelay
+            setStatus(clickStatus,'Click error: '..tostring(err),true)
+        end
     end
 end)
-task.spawn(function()
-    while alive do
-        if click then
-            local ok,err=pcall(function() action:FireServer('DPC') end)
-            if not ok then warn('[ABS Auto Click]',err) end
-        end
-        task.wait(click and clickInterval or .2)
-    end
-end)
-print('[Anime Brawlers Hub V1.3] Loaded. Right Ctrl to hide/show.')
+print('[Anime Brawlers Hub V2.0] Loaded. Right Ctrl to hide/show.')
