@@ -1,4 +1,4 @@
--- Anime Brawlers Hub v2.2 | Standalone client build
+-- Anime Brawlers Hub v2.3 | Standalone client build
 -- Existing game commands only; no assumed stop-attack or acknowledgement remote.
 local Players = game:GetService('Players')
 local RS = game:GetService('ReplicatedStorage')
@@ -20,6 +20,7 @@ local CONFIG = {
     TargetCheck = 0.15, AttackRefresh = 1, ClickInterval = 0.06,
     RingInterval = 0.05, RingSegments = 64, RetryDelay = 1,
     SummonInterval = 0.1, SummonStopFraction = 0.15, SummonCheck = 0.05,
+    CoinDwell = 1, CoinArrival = 3, CoinTravelTimeout = 18, CoinDeathTimeout = 30, CoinMoveRefresh = 0.5,
 }
 local state = {
     alive = true, farm = false, click = false, summon = false, radius = CONFIG.Radius,
@@ -29,6 +30,9 @@ local state = {
     target = nil, targetHealth = nil, targetSource = nil, targetDirty = false,
     lastAttack = -math.huge, nextAttack = 0, nextFarm = 0, nextClick = 0,
     nextRing = 0, character = nil, folder = nil, shown = true,
+    coin = false, coinHome = nil, coinPhase = nil, coinTarget = nil,
+    coinSeen = nil, coinDead = false, coinPeak = nil, coinLastPosition = nil,
+    coinCharacter = nil, coinDeadline = 0, coinNextMove = 0, coinDwellUntil = nil,
 }
 local connections = {}
 local healthConnection
@@ -117,6 +121,9 @@ local function watchHealth(npc, hp, source, signal)
         local value = health(npc)
         local old = state.targetHealth
         state.targetHealth = value
+        if state.coin and (state.coinSeen == npc or state.coinTarget == npc) and value ~= nil and value <= 0 then
+            state.coinDead = true
+        end
         -- Preserve the death transition even if a recycled model revives before the next tick.
         if (value ~= nil and value <= 0) or (old ~= nil and old <= 0 and value ~= nil and value > 0) then
             state.targetGeneration = state.targetGeneration + 1
@@ -140,8 +147,8 @@ local C = {
 }
 local gui = create('ScreenGui', {Name='AnimeBrawlersHub', ResetOnSpawn=false,
     ZIndexBehavior=Enum.ZIndexBehavior.Sibling}, playerGui)
-local panel = create('Frame', {Size=UDim2.fromOffset(350,416),
-    Position=UDim2.new(.5,-175,.5,-208), BackgroundColor3=C.panel,
+local panel = create('Frame', {Size=UDim2.fromOffset(350,512),
+    Position=UDim2.new(.5,-175,.5,-256), BackgroundColor3=C.panel,
     BorderSizePixel=0}, gui)
 corner(panel,12)
 create('UIStroke', {Color=Color3.fromRGB(64,79,109),Transparency=.35}, panel)
@@ -153,7 +160,7 @@ local function label(parent, text, x,y,w,h,size, bold)
 end
 local header = create('Frame',{Name='DragHeader',Position=UDim2.fromOffset(0,0),
     Size=UDim2.new(1,-53,0,44),BackgroundTransparency=1,Active=true},panel)
-local title = label(header,'ANIME BRAWLERS HUB  |  V2.2',16,0,275,44,14,true)
+local title = label(header,'ANIME BRAWLERS HUB  |  V2.3',16,0,275,44,14,true)
 title.TextColor3=C.text
 local function button(text,x,y,w,h)
     local b=create('TextButton',{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
@@ -173,8 +180,11 @@ local summonBtn=button('Smart Summon: OFF',15,183,320,38)
 local farmStatus=label(panel,'Farm: off',16,228,318,37,12,false)
 local clickStatus=label(panel,'Click: off',16,267,318,30,12,false)
 local summonStatus=label(panel,'Summon: off',16,300,318,48,12,false)
-local hint=label(panel,'Right Ctrl: hide/show  •  Drag title to move',16,355,318,18,10,false)
-local unloadBtn=button('Unload Hub',15,380,320,26)
+local coinBtn=button('Smart Coin Collect: OFF',15,350,320,34)
+local homeBtn=button('Set Summon Position',15,389,320,34)
+local coinStatus=label(panel,'Coins: off',16,427,318,35,12,false)
+local hint=label(panel,'Right Ctrl: hide/show  •  Drag title to move',16,466,318,18,10,false)
+local unloadBtn=button('Unload Hub',15,486,320,22)
 local function setStatus(obj,text,isError)
     local color=isError and C.error or C.muted
     if obj.Text~=text then obj.Text=text end
@@ -290,6 +300,9 @@ end
 local function summonStep(now,hrp)
     if not state.summon or now<state.nextSummonCheck then return end
     state.nextSummonCheck=now+CONFIG.SummonCheck
+    if state.coinPhase then
+        setStatus(summonStatus,'Summon: paused for coin trip'); return
+    end
     if not hrp or UIS:GetFocusedTextBox() then
         setStatus(summonStatus,'Summon: waiting for character/input'); return
     end
@@ -347,6 +360,152 @@ local function summonStep(now,hrp)
         sendSummon(now)
     end
 end
+-- Coin trips use ordinary Humanoid movement, not an assumed collection remote.
+local function stopWalking()
+    local hrp=root()
+    local hum=hrp and hrp.Parent:FindFirstChildOfClass('Humanoid')
+    if hum and state.coinCharacter==player.Character then hum:MoveTo(hrp.Position) end
+end
+local function clearCoinTrip()
+    state.coinPhase,state.coinTarget,state.coinSeen=nil,nil,nil
+    state.coinDead,state.coinPeak,state.coinLastPosition=false,nil,nil
+    state.coinDwellUntil,state.coinNextMove=nil,0
+end
+local function stopCoins(message)
+    if state.coinPhase then stopWalking() end
+    clearCoinTrip()
+    state.coin=false
+    paintToggle(coinBtn,false,'Smart Coin Collect')
+    setStatus(coinStatus,message or 'Coins: off',message~=nil)
+    clearTarget(); resetSummonTarget(); state.nextFarm=0
+end
+local function saveHome(hrp)
+    state.coinHome=hrp.Position
+    state.coinCharacter=player.Character
+    if state.summon then state.summonOrigin=hrp.Position end
+    setStatus(coinStatus,'Coins: summon position saved')
+end
+local function goHome(now)
+    state.coinPhase='return'
+    state.coinDeadline=now+CONFIG.CoinTravelTimeout
+    state.coinNextMove=0
+end
+local function walkTo(now,hrp,pos)
+    local hum=hrp.Parent:FindFirstChildOfClass('Humanoid')
+    if not hum then error('Humanoid unavailable') end
+    local delta=hrp.Position-pos
+    if Vector3.new(delta.X,0,delta.Z).Magnitude<=CONFIG.CoinArrival and math.abs(delta.Y)<=8 then
+        hum:MoveTo(hrp.Position)
+        return true
+    end
+    if now>=state.coinNextMove then
+        state.coinNextMove=now+CONFIG.CoinMoveRefresh
+        hum:MoveTo(pos)
+    end
+    return false
+end
+local function coinStep(now,hrp)
+    if not state.coin then return end
+    if not hrp or state.coinCharacter~=player.Character then
+        stopCoins('Coins: character changed; save position again'); return
+    end
+    if not state.farm then
+        if state.coinPhase and state.coinPhase~='return' then goHome(now) end
+        if not state.coinPhase then setStatus(coinStatus,'Coins: waiting for Auto Farm'); return end
+    end
+    if not state.coinPhase then
+        local npc=state.target
+        -- A cached target also covers a death/removal between scheduler ticks.
+        if npc and state.coinSeen~=npc then
+            state.coinSeen=npc; state.coinDead=false; state.coinPeak=nil; state.coinLastPosition=nil
+        end
+        npc=state.coinSeen
+        if not npc then setStatus(coinStatus,'Coins: waiting for farm target'); return end
+        local present=npc.Parent==state.folder and state.folder~=nil
+        local hp=present and health(npc) or nil
+        local part=present and npcPart(npc) or nil
+        if part then state.coinLastPosition=part.Position end
+        if type(hp)=='number' and hp==hp and hp>0 and hp<math.huge then
+            state.coinPeak=math.max(state.coinPeak or hp,hp)
+        end
+        local maximum=present and (maxHealth(npc) or state.coinPeak) or nil
+        local dead=state.coinDead or not present or (type(hp)=='number' and hp<=0)
+        local low=type(hp)=='number' and maximum and hp<=maximum*CONFIG.SummonStopFraction
+        if not state.target and not dead then
+            clearCoinTrip(); setStatus(coinStatus,'Coins: waiting for farm target'); return
+        end
+        if not (dead or low) then setStatus(coinStatus,'Coins: waiting for 15% HP'); return end
+        if not state.coinLastPosition then
+            clearCoinTrip(); setStatus(coinStatus,'Coins: enemy position unavailable',true); return
+        end
+        state.coinTarget=npc
+        state.coinDead=dead
+        state.coinPhase='outbound'
+        state.coinDeadline=now+CONFIG.CoinTravelTimeout
+        state.coinNextMove=0
+        releaseSummonKey()
+        resetSummonTarget()
+    end
+    local npc=state.coinTarget
+    if state.coinPhase=='outbound' or state.coinPhase=='waitDeath' or state.coinPhase=='dwell' then
+        local present=npc and state.folder and npc.Parent==state.folder
+        local hp=present and health(npc) or nil
+        if not present or (type(hp)=='number' and hp<=0) then state.coinDead=true end
+        if not state.coinDead then
+            local part=npcPart(npc)
+            if part then state.coinLastPosition=part.Position end
+        end
+    end
+    if state.coinPhase=='outbound' then
+        setStatus(coinStatus,'Coins: walking to enemy')
+        if walkTo(now,hrp,state.coinLastPosition) then
+            state.coinPhase='waitDeath'
+            state.coinDeadline=now+CONFIG.CoinDeathTimeout
+        elseif now>=state.coinDeadline then goHome(now) end
+    end
+    if state.coinPhase=='waitDeath' then
+        if state.coinDead then
+            if walkTo(now,hrp,state.coinLastPosition) then
+                state.coinPhase='dwell'
+                state.coinDwellUntil=now+CONFIG.CoinDwell
+                stopWalking()
+            else
+                state.coinPhase='outbound'
+                state.coinDeadline=now+CONFIG.CoinTravelTimeout
+            end
+        elseif now>=state.coinDeadline then goHome(now)
+        else
+            setStatus(coinStatus,'Coins: waiting for enemy death')
+            walkTo(now,hrp,state.coinLastPosition)
+        end
+    end
+    if state.coinPhase=='dwell' then
+        setStatus(coinStatus,'Coins: waiting 1s for pickup')
+        if now>=state.coinDwellUntil then goHome(now) end
+    end
+    if state.coinPhase=='return' then
+        setStatus(coinStatus,'Coins: returning to summon position')
+        if walkTo(now,hrp,state.coinHome) then
+            clearCoinTrip(); clearTarget(); resetSummonTarget()
+            state.nextFarm=0; state.nextSummonCheck=0
+            setStatus(coinStatus,'Coins: back at summon position')
+        elseif now>=state.coinDeadline then stopCoins('Coins: return timed out; move back manually') end
+    end
+end
+bind(coinBtn.Activated,function()
+    if state.coin then stopCoins(); return end
+    local hrp=root()
+    if not hrp then setStatus(coinStatus,'Coins: character unavailable',true); return end
+    clearCoinTrip(); saveHome(hrp)
+    state.coin=true
+    paintToggle(coinBtn,true,'Smart Coin Collect')
+end)
+bind(homeBtn.Activated,function()
+    if state.coinPhase then setStatus(coinStatus,'Coins: wait until trip ends',true); return end
+    local hrp=root()
+    if not hrp then setStatus(coinStatus,'Coins: character unavailable',true); return end
+    saveHome(hrp)
+end)
 -- Input and lifetime
 bind(summonBtn.Activated,function()
     if state.summon then stopSummon(); return end
@@ -354,7 +513,7 @@ bind(summonBtn.Activated,function()
     if not hrp then setStatus(summonStatus,'Summon: character unavailable',true); return end
     if state.summonInputBusy then return end
     state.summon=true
-    state.summonOrigin=hrp.Position
+    state.summonOrigin=state.coin and state.coinHome or hrp.Position
     state.nextSummon,state.nextSummonCheck=0,0
     resetSummonTarget()
     paintToggle(summonBtn,true,'Smart Summon')
@@ -415,7 +574,8 @@ bind(UIS.InputChanged,function(input)
 end)
 cleanup=function()
     if not state.alive then return end
-    state.alive,state.farm,state.click,state.summon=false,false,false,false
+    if state.coinPhase then stopWalking() end
+    state.alive,state.farm,state.click,state.summon,state.coin=false,false,false,false,false
     releaseSummonKey()
     clearTarget()
     for _,connection in ipairs(connections) do connection:Disconnect() end
@@ -430,7 +590,7 @@ bind(gui.Destroying,cleanup)
 
 -- Farm engine: hold a valid target, scan only when a replacement is needed.
 local function farmStep(now,hrp)
-    if not state.farm or now<state.nextFarm then return end
+    if not state.farm or state.coinPhase or now<state.nextFarm then return end
     state.nextFarm=now+CONFIG.TargetCheck
     local folder=workspace:FindFirstChild('LiveNPCs')
     if state.folder~=folder or state.character~=player.Character then
@@ -510,9 +670,14 @@ local function clickStep(now,hrp)
 end
 -- Single scheduler, no catch-up bursts after frame lag. No scanning when disabled.
 bind(RunService.Heartbeat,function()
-    if not state.alive or (not state.farm and not state.click and not state.summon) then return end
+    if not state.alive or (not state.farm and not state.click and not state.summon and not state.coin) then return end
     local now=os.clock()
     local hrp=root()
+    -- Run before farm selection so death/low HP can be captured before target replacement.
+    if state.coin then
+        local ok,err=pcall(coinStep,now,hrp)
+        if not ok then stopCoins('Coins error: '..tostring(err)) end
+    end
     if state.farm then
         local ok,err=pcall(farmStep,now,hrp)
         if not ok then
@@ -533,4 +698,4 @@ bind(RunService.Heartbeat,function()
         if not ok then stopSummon('Summon error: '..tostring(err)) end
     end
 end)
-print('[Anime Brawlers Hub V2.2] Loaded. Right Ctrl to hide/show.')
+print('[Anime Brawlers Hub V2.3] Loaded. Right Ctrl to hide/show.')
