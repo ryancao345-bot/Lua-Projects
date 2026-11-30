@@ -1,4 +1,4 @@
--- Anime Brawlers Hub v2.1 | Standalone client build
+-- Anime Brawlers Hub v2.2 | Standalone client build
 -- Existing game commands only; no assumed stop-attack or acknowledgement remote.
 local Players = game:GetService('Players')
 local RS = game:GetService('ReplicatedStorage')
@@ -19,12 +19,13 @@ local CONFIG = {
     MaxVerticalDistance = 20, -- horizontal radius, with a separate height limit
     TargetCheck = 0.15, AttackRefresh = 1, ClickInterval = 0.06,
     RingInterval = 0.05, RingSegments = 64, RetryDelay = 1,
-    SummonInterval = 2.5, SummonStopFraction = 0.15, SummonCheck = 0.15,
+    SummonInterval = 0.1, SummonStopFraction = 0.15, SummonCheck = 0.05,
 }
 local state = {
     alive = true, farm = false, click = false, summon = false, radius = CONFIG.Radius,
     nextSummon = 0, nextSummonCheck = 0, summonTarget = nil, summonHP = nil,
-    summonBaseline = nil, summonPeak = nil, summonOrigin = nil, summonInputBusy = false,
+    summonPeak = nil, summonOrigin = nil, summonInputBusy = false,
+    summonConfirmed = false, summonGeneration = nil, targetGeneration = 0,
     target = nil, targetHealth = nil, targetSource = nil, targetDirty = false,
     lastAttack = -math.huge, nextAttack = 0, nextFarm = 0, nextClick = 0,
     nextRing = 0, character = nil, folder = nil, shown = true,
@@ -101,6 +102,7 @@ local function disconnectHealth()
     if healthConnection then healthConnection:Disconnect(); healthConnection = nil end
 end
 local function clearTarget()
+    state.targetGeneration = state.targetGeneration + 1
     disconnectHealth()
     state.target, state.targetHealth, state.targetSource = nil, nil, nil
     state.targetDirty = false
@@ -117,6 +119,7 @@ local function watchHealth(npc, hp, source, signal)
         state.targetHealth = value
         -- Preserve the death transition even if a recycled model revives before the next tick.
         if (value ~= nil and value <= 0) or (old ~= nil and old <= 0 and value ~= nil and value > 0) then
+            state.targetGeneration = state.targetGeneration + 1
             state.targetDirty = true
             state.nextFarm = 0
         end
@@ -150,7 +153,7 @@ local function label(parent, text, x,y,w,h,size, bold)
 end
 local header = create('Frame',{Name='DragHeader',Position=UDim2.fromOffset(0,0),
     Size=UDim2.new(1,-53,0,44),BackgroundTransparency=1,Active=true},panel)
-local title = label(header,'ANIME BRAWLERS HUB  |  V2.1',16,0,275,44,14,true)
+local title = label(header,'ANIME BRAWLERS HUB  |  V2.2',16,0,275,44,14,true)
 title.TextColor3=C.text
 local function button(text,x,y,w,h)
     local b=create('TextButton',{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),
@@ -226,7 +229,8 @@ end
 
 -- Smart Summon uses the visible single-summon E shortcut, never an assumed remote.
 local function resetSummonTarget()
-    state.summonTarget, state.summonHP, state.summonBaseline, state.summonPeak = nil, nil, nil, nil
+    state.summonTarget, state.summonHP, state.summonPeak = nil, nil, nil
+    state.summonConfirmed, state.summonGeneration = false, nil
 end
 local function maxHealth(npc)
     local hum = npc:FindFirstChildOfClass('Humanoid')
@@ -313,24 +317,33 @@ local function summonStep(now,hrp)
         resetSummonTarget()
         setStatus(summonStatus,'Summon: waiting for respawn'); return
     end
-    if state.summonTarget~=target or state.summonHP==nil or hp>state.summonHP then
+    -- A new target or a recycled NPC life requires fresh damage confirmation.
+    if state.summonTarget~=target or state.summonGeneration~=state.targetGeneration or state.summonHP==nil then
+        resetSummonTarget()
         state.summonTarget=target
+        state.summonGeneration=state.targetGeneration
         state.summonHP=hp
-        state.summonBaseline=hp
         state.summonPeak=hp
-        setStatus(summonStatus,'Summon: waiting for combat damage'); return
     end
-    state.summonHP=hp
     state.summonPeak=math.max(state.summonPeak or hp,hp)
     local maximum=maxHealth(target) or state.summonPeak
     if hp<=maximum*CONFIG.SummonStopFraction then
+        -- If the NPC heals above 15%, require fresh damage before resuming.
+        state.summonConfirmed=false
+        state.summonHP=hp
         setStatus(summonStatus,'Summon: paused; enemy HP at/below 15%'); return
     end
-    if hp>=state.summonBaseline then
-        setStatus(summonStatus,'Summon: waiting for damage before next E'); return
+    -- Only the first health decrease is required, not damage between every E.
+    if not state.summonConfirmed then
+        if hp < state.summonHP then
+            state.summonConfirmed=true
+        else
+            state.summonHP=hp
+            setStatus(summonStatus,'Summon: waiting for initial combat damage'); return
+        end
     end
+    state.summonHP=hp
     if now>=state.nextSummon and not state.summonInputBusy then
-        state.summonBaseline=hp
         sendSummon(now)
     end
 end
@@ -449,7 +462,10 @@ local function farmStep(now,hrp)
         state.targetDirty=true
     else
         local previous=state.targetHealth
-        if previous~=nil and previous<=0 and hp~=nil and hp>0 then state.targetDirty=true end
+        if previous~=nil and previous<=0 and hp~=nil and hp>0 then
+            state.targetGeneration=state.targetGeneration+1
+            state.targetDirty=true
+        end
         state.targetHealth=hp
     end
     local target=state.target
@@ -517,4 +533,4 @@ bind(RunService.Heartbeat,function()
         if not ok then stopSummon('Summon error: '..tostring(err)) end
     end
 end)
-print('[Anime Brawlers Hub V2.1] Loaded. Right Ctrl to hide/show.')
+print('[Anime Brawlers Hub V2.2] Loaded. Right Ctrl to hide/show.')
